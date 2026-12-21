@@ -74,7 +74,7 @@ class KotlinSampleActivity : AppCompatActivity() {
         billingConnector = BillingConnector(
             this,
             "license_key", // "license_key" - the license key (public key) from Play Console, used to verify purchase signatures
-            lifecycle
+            lifecycle,
         )
             .setConsumableIds(consumableIds) // To set consumable IDs - call only for consumable products
             .setNonConsumableIds(nonConsumableIds) // To set non-consumable IDs - call only for non-consumable products
@@ -84,8 +84,7 @@ class KotlinSampleActivity : AppCompatActivity() {
             .enableLogging() // To enable logging for debugging throughout the library - this can be skipped
             .connect() // To connect the billing client with Google Play
 
-        billingConnector.setBillingEventListener(object :
-            BillingEventListener {
+        val billingEventListener = object : BillingEventListener {
             override fun onProductsFetched(productDetails: List<ProductInfo>) {
                 /*
                  * Provides the details of the products available for purchase
@@ -94,12 +93,9 @@ class KotlinSampleActivity : AppCompatActivity() {
                  * and again after the connection is re-established
                  * */
 
-                var product: String
-                var price: String? // null for subscriptions (they have no one-time purchase offer)
-
                 for (productInfo in productDetails) {
-                    product = productInfo.product
-                    price = productInfo.oneTimePurchaseOfferFormattedPrice
+                    val product = productInfo.product
+                    val price = productInfo.oneTimePurchaseOfferFormattedPrice // null for subscriptions (they have no one-time purchase offer)
 
                     if (product.equals("consumable_id_1", ignoreCase = true)) {
                         //TODO - do something
@@ -107,7 +103,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Product fetched: $product",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
 
                         //TODO - do something
@@ -115,7 +111,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Product price: $price",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
                     }
 
@@ -127,24 +123,27 @@ class KotlinSampleActivity : AppCompatActivity() {
 
             override fun onPurchasedProductsFetched(
                 productType: ProductType,
-                purchases: List<PurchaseInfo>
+                purchases: List<PurchaseInfo>,
             ) {
                 /*
-                * This will be called even when no purchased products are returned by the API
-                *
-                * It is triggered after connecting and again every time purchases are refreshed
-                * (each time the activity resumes, or when refreshPurchases() is called)
-                * */
+                 * Triggered separately for INAPP and SUBS when product IDs of that type are configured
+                 * (and SUBS only when supported on the device). Called even when no purchased products are returned
+                 *
+                 * Triggered after connecting and again every time purchases are refreshed
+                 * (each time the activity resumes, or when refreshPurchases() is called)
+                 * */
 
                 when (productType) {
                     ProductType.INAPP -> {
                         // Triggered for in-app (one-time) purchases
                         //TODO - restore non-consumable purchases
+                        Log.d("BillingConnector", "Purchased in-app products fetched")
                     }
 
                     ProductType.SUBS -> {
                         // Triggered for subscription products
                         //TODO - restore subscriptions
+                        Log.d("BillingConnector", "Purchased subscriptions fetched")
                     }
 
                     ProductType.COMBINED -> {
@@ -153,21 +152,21 @@ class KotlinSampleActivity : AppCompatActivity() {
                 }
 
                 /*
-                * Restore entitlements only for NON-CONSUMABLE products and SUBSCRIPTIONS that are PURCHASED and acknowledged
-                *
-                * PENDING purchases are listed too, and CONSUMABLE products are granted in onPurchaseConsumed
-                * Purchases that are not acknowledged yet are acknowledged by the library right after this callback,
-                * they are granted in onPurchaseAcknowledged (Google refunds a purchase that can't be acknowledged)
-                * */
+                 * Restore entitlements only for NON-CONSUMABLE products and SUBSCRIPTIONS that are PURCHASED and acknowledged
+                 *
+                 * PENDING purchases are listed too, and CONSUMABLE products are granted in onPurchaseConsumed
+                 * Purchases that are not acknowledged yet are acknowledged by the library right after this callback,
+                 * they are granted in onPurchaseAcknowledged (Google refunds a purchase that can't be acknowledged)
+                 * */
                 purchases.filter { it.isPurchased && it.isAcknowledged }.forEach {
                     when (it.product) {
                         "non_consumable_id_2" -> {
                             //TODO - do something
-                            Log.d("BillingConnector", "Purchased product fetched: $it")
+                            Log.d("BillingConnector", "Purchased product fetched: ${it.product}")
                             Toast.makeText(
                                 this@KotlinSampleActivity,
-                                "Purchased product fetched: $it",
-                                Toast.LENGTH_SHORT
+                                "Purchased product fetched: ${it.product}",
+                                Toast.LENGTH_SHORT,
                             ).show()
                         }
 
@@ -184,20 +183,17 @@ class KotlinSampleActivity : AppCompatActivity() {
                  * Grant it in onPurchaseAcknowledged (non-consumables, subscriptions) or onPurchaseConsumed (consumables)
                  * */
 
-                var product: String
-                var purchaseToken: String
-
                 for (purchaseInfo in purchases) {
-                    product = purchaseInfo.product
-                    purchaseToken = purchaseInfo.purchaseToken
+                    val product = purchaseInfo.product
+                    val purchaseToken = purchaseInfo.purchaseToken
 
-                    if (product.equals("subscription_id_3", ignoreCase = true)) {
+                    if (product.equals("consumable_id_1", ignoreCase = true)) {
                         //TODO - do something
                         Log.d("BillingConnector", "Product purchased: $product")
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Product purchased: $product",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
 
                         //TODO - do something
@@ -205,7 +201,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Purchase token: $purchaseToken",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
                     }
 
@@ -236,7 +232,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Acknowledged: ${purchase.product}",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
                     }
 
@@ -260,7 +256,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                         Toast.makeText(
                             this@KotlinSampleActivity,
                             "Consumed: ${purchase.product}",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_SHORT,
                         ).show()
                     }
 
@@ -270,7 +266,7 @@ class KotlinSampleActivity : AppCompatActivity() {
 
             override fun onProductQueryError(
                 productId: String,
-                response: BillingResponse
+                response: BillingResponse,
             ) {
                 /*
                  * Triggered when Google Play doesn't return the details of a product ID
@@ -284,14 +280,22 @@ class KotlinSampleActivity : AppCompatActivity() {
                 Toast.makeText(
                     this@KotlinSampleActivity,
                     "Product query error: ${response.debugMessage}",
-                    Toast.LENGTH_SHORT
+                    Toast.LENGTH_SHORT,
                 ).show()
             }
 
             override fun onBillingError(
                 billingConnector: BillingConnector,
-                response: BillingResponse
+                response: BillingResponse,
             ) {
+                /*
+                 * Errors are also reported for the connection, not only for purchases
+                 * Only transient connection errors (SERVICE_UNAVAILABLE, CLIENT_DISCONNECTED, NETWORK_ERROR, ERROR)
+                 * are retried automatically. Permanent errors (such as BILLING_UNAVAILABLE, PLAY_STORE_NOT_INSTALLED,
+                 * FEATURE_NOT_SUPPORTED, or DEVELOPER_ERROR) are not retried
+                 * Because transient connection errors can be reported again while retrying (e.g. while offline),
+                 * avoid showing a dialog for every error
+                 * */
                 when (response.errorType) {
                     ErrorType.CLIENT_NOT_READY -> {
                         //TODO - client is not ready yet
@@ -411,18 +415,22 @@ class KotlinSampleActivity : AppCompatActivity() {
                 }
 
                 Log.d(
-                    "BillingConnector", "Error type: ${response.errorType}" +
-                            " Response code: ${response.responseCode}" + " Message: ${response.debugMessage}"
+                    "BillingConnector",
+                    "Error type: ${response.errorType}" +
+                        " Response code: ${response.responseCode}" +
+                        " Message: ${response.debugMessage}",
                 )
 
                 Toast.makeText(
                     this@KotlinSampleActivity,
-                    "Error type: ${response.errorType}" + " Response code: ${response.responseCode}"
-                            + " Message: ${response.debugMessage}",
-                    Toast.LENGTH_SHORT
+                    "Error type: ${response.errorType}" +
+                        " Response code: ${response.responseCode}" +
+                        " Message: ${response.debugMessage}",
+                    Toast.LENGTH_SHORT,
                 ).show()
             }
-        })
+        }
+        billingConnector.setBillingEventListener(billingEventListener)
     }
 
     private fun initViews() {
@@ -473,7 +481,7 @@ class KotlinSampleActivity : AppCompatActivity() {
 
         // Open the Google Play page where the user can cancel the subscription
         cancelSubscription.setOnClickListener {
-            billingConnector.unsubscribe(this, "subscription_id_3")
+            billingConnector.unsubscribe(this, "subscription_id_1")
         }
 
         // Exit app on button click
@@ -518,10 +526,6 @@ class KotlinSampleActivity : AppCompatActivity() {
                 //TODO - do something
                 Log.d("BillingConnector", "Device subscription support: client DISCONNECTED")
             }
-
-            else -> {
-                Log.d("BillingConnector", "None of the above SupportState match")
-            }
         }
 
         /*
@@ -540,7 +544,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                     //TODO - do something
                     Log.d(
                         "BillingConnector",
-                        "The product: ${productInfo.product} is not purchased"
+                        "The product: ${productInfo.product} is not purchased",
                     )
                 }
 
@@ -548,7 +552,7 @@ class KotlinSampleActivity : AppCompatActivity() {
                     //TODO - do something
                     Log.d(
                         "BillingConnector",
-                        "Cannot check: ${productInfo.product} because client is not ready"
+                        "Cannot check: ${productInfo.product} because client is not ready",
                     )
                 }
 
@@ -556,12 +560,8 @@ class KotlinSampleActivity : AppCompatActivity() {
                     //TODO - do something
                     Log.d(
                         "BillingConnector",
-                        "Cannot check: ${productInfo.product} because purchased products are not fetched yet"
+                        "Cannot check: ${productInfo.product} because purchased products are not fetched yet",
                     )
-                }
-
-                else -> {
-                    Log.d("BillingConnector", "None of the above PurchasedResult match")
                 }
             }
         }

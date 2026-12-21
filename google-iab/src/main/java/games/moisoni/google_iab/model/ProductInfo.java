@@ -124,7 +124,7 @@ public class ProductInfo {
     }
 
     /**
-     * Returns the formatted price of the one-time purchase offer
+     * Returns the formatted price of the default one-time purchase offer
      * <p>
      * Null for subscriptions, which have no one-time purchase offer (see getSubscriptionOfferDetails())
      */
@@ -134,14 +134,14 @@ public class ProductInfo {
     }
 
     /**
-     * Returns the price in micro-units of the one-time purchase offer, or 0 for subscriptions
+     * Returns the price in micro-units of the default one-time purchase offer, or 0 for subscriptions
      */
     public long getOneTimePurchaseOfferPriceAmountMicros() {
         return oneTimePurchaseOfferPriceAmountMicros;
     }
 
     /**
-     * Returns the ISO 4217 currency code of the one-time purchase offer
+     * Returns the ISO 4217 currency code of the default one-time purchase offer
      * <p>
      * Null for subscriptions, which have no one-time purchase offer (see getSubscriptionOfferDetails())
      */

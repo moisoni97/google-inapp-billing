@@ -1,10 +1,13 @@
 package games.moisoni.google_inapp_billing;
 
 import android.os.Bundle;
+import android.util.Log;
+import android.view.View;
 import android.widget.Button;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 
 import java.util.ArrayList;
@@ -32,12 +35,18 @@ import games.moisoni.google_iab.model.PurchaseInfo;
  */
 public class RemoveAdsExampleActivity extends AppCompatActivity {
 
+    private static final String TAG = "RemoveAdsExample";
+
     private BillingConnector billingConnector;
+    private Button removeAdsButton;
 
     // This is the variable in which we'll store the status of the purchase
     // Once we'll have the data stored, we can retrieve it in any activity or fragment,
     // to update the code and the UI accordingly to the user purchase
     private boolean userPrefersAdFree = false;
+
+    // Only surface connection errors after the user starts a purchase, not during background retries
+    private boolean showPurchaseErrors = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,39 +91,33 @@ public class RemoveAdsExampleActivity extends AppCompatActivity {
             // It's triggered after connecting and each time the activity resumes, so it also keeps the status in sync (e.g. after a refund)
             @Override
             public void onPurchasedProductsFetched(@NonNull ProductType productType, @NonNull List<PurchaseInfo> purchases) {
-                boolean isOwned = false;
-                boolean isAcknowledged = false;
-
-                for (PurchaseInfo purchaseInfo : purchases) {
-                    // PENDING purchases are listed too, only PURCHASED ones count
-                    if (purchaseInfo.getProduct().equalsIgnoreCase(getString(R.string.remove_ads_play_console_id)) && purchaseInfo.isPurchased()) {
-                        isOwned = true;
-                        isAcknowledged = purchaseInfo.isAcknowledged();
-                        break;
-                    }
+                if (productType != ProductType.INAPP) {
+                    return;
                 }
 
-                if (isOwned && isAcknowledged && !userPrefersAdFree) {
+                PurchaseInfo removeAdsPurchase = findRemoveAdsPurchase(purchases);
+
+                if (removeAdsPurchase != null && removeAdsPurchase.isAcknowledged() && !userPrefersAdFree) {
                     // Here we are saving the purchase status into our "userPrefersAdFree" variable
                     // A purchase that is not acknowledged yet is granted in onPurchaseAcknowledged
                     userPrefersAdFree = true;
                     SharedPrefsHelper.putBoolean("userPrefersAdFree", true);
+                    updateRemoveAdsButton();
 
                     Toast.makeText(RemoveAdsExampleActivity.this, "The previous purchase was successfully restored.", Toast.LENGTH_SHORT).show();
-                } else if (!isOwned && userPrefersAdFree
+                } else if (removeAdsPurchase == null && userPrefersAdFree
                         && billingConnector.isPurchased(getString(R.string.remove_ads_play_console_id)) == PurchasedResult.NO) {
-                    // This callback is triggered separately for in-app products and subscriptions,
-                    // so the product missing from "purchases" is not enough: isPurchased() confirms it's no longer owned
                     // The product is no longer owned (e.g. refunded), so ads are shown again
                     userPrefersAdFree = false;
                     SharedPrefsHelper.putBoolean("userPrefersAdFree", false);
+                    updateRemoveAdsButton();
                 }
             }
 
             // This IS NOT the listener in which we'll give user entitlement for purchases (the purchase can still be PENDING, see README.md)
             @Override
             public void onProductsPurchased(@NonNull List<PurchaseInfo> purchases) {
-
+                showPurchaseErrors = false;
             }
 
             // This IS the listener in which we'll give user entitlement for purchases (the README.md explains why)
@@ -127,6 +130,7 @@ public class RemoveAdsExampleActivity extends AppCompatActivity {
                     // Here we are saving the purchase status into our "userPrefersAdFree" variable
                     userPrefersAdFree = true;
                     SharedPrefsHelper.putBoolean("userPrefersAdFree", true);
+                    updateRemoveAdsButton();
 
                     Toast.makeText(RemoveAdsExampleActivity.this, "The purchase was successfully made.", Toast.LENGTH_SHORT).show();
                 }
@@ -145,24 +149,48 @@ public class RemoveAdsExampleActivity extends AppCompatActivity {
             @Override
             public void onBillingError(@NonNull BillingConnector billingConnector, @NonNull BillingResponse response) {
                 // Errors are reported for the connection too, not only for the purchase flow
-                // A failed connection is retried automatically, so its error can be reported again (e.g. while the device is offline)
+                // Transient connection errors are retried automatically in the background, so only display
+                // them when the user initiated a purchase
                 switch (response.getErrorType()) {
+                    case CLIENT_NOT_READY:
+                        showPurchaseErrors = false;
+                        Toast.makeText(RemoveAdsExampleActivity.this, "Google Play is not ready yet. Please try again in a moment.", Toast.LENGTH_SHORT).show();
+                        break;
+                    case USER_CANCELED:
+                        showPurchaseErrors = false;
+                        break;
                     case ACKNOWLEDGE_WARNING:
                         // This response will be triggered when the purchase is still PENDING (reported once per purchase)
                         Toast.makeText(RemoveAdsExampleActivity.this, "The transaction is still pending. Please come back later to receive the purchase!", Toast.LENGTH_SHORT).show();
                         break;
                     case NETWORK_ERROR:
                     case SERVICE_UNAVAILABLE:
-                        Toast.makeText(RemoveAdsExampleActivity.this, "Google Play can't be reached at the moment. Check your internet connection!", Toast.LENGTH_SHORT).show();
+                        if (showPurchaseErrors) {
+                            showPurchaseErrors = false;
+                            Toast.makeText(RemoveAdsExampleActivity.this, "Google Play can't be reached at the moment. Check your internet connection!", Toast.LENGTH_SHORT).show();
+                        } else {
+                            Log.w(TAG, "Connection error: " + response.getErrorType() + " - " + response.getDebugMessage());
+                        }
                         break;
                     case BILLING_UNAVAILABLE:
-                        // For example, the Play Store is outdated, no Google account is signed in, or billing is not available in the user's country
-                        Toast.makeText(RemoveAdsExampleActivity.this, "Purchases are not available on this device or Google account.", Toast.LENGTH_SHORT).show();
+                        if (showPurchaseErrors) {
+                            showPurchaseErrors = false;
+                            // For example, the Play Store is outdated, no Google account is signed in, or billing is not available in the user's country
+                            Toast.makeText(RemoveAdsExampleActivity.this, "Purchases are not available on this device or Google account.", Toast.LENGTH_SHORT).show();
+                        } else {
+                            Log.w(TAG, "Billing unavailable: " + response.getDebugMessage());
+                        }
                         break;
                     case ERROR:
-                        Toast.makeText(RemoveAdsExampleActivity.this, "Something went wrong. Please try again later!", Toast.LENGTH_SHORT).show();
+                        if (showPurchaseErrors) {
+                            showPurchaseErrors = false;
+                            Toast.makeText(RemoveAdsExampleActivity.this, "Something went wrong. Please try again later!", Toast.LENGTH_SHORT).show();
+                        } else {
+                            Log.w(TAG, "Billing error: " + response.getDebugMessage());
+                        }
                         break;
                     case ITEM_ALREADY_OWNED:
+                        showPurchaseErrors = false;
                         // The library refreshes the purchases after this error, onPurchasedProductsFetched restores the purchase
                         Toast.makeText(RemoveAdsExampleActivity.this, "You already own this product, restoring the purchase...", Toast.LENGTH_SHORT).show();
                         break;
@@ -171,8 +199,29 @@ public class RemoveAdsExampleActivity extends AppCompatActivity {
         });
     }
 
+    @Nullable
+    private PurchaseInfo findRemoveAdsPurchase(@NonNull List<PurchaseInfo> purchases) {
+        String removeAdsProductId = getString(R.string.remove_ads_play_console_id);
+        for (PurchaseInfo purchaseInfo : purchases) {
+            // PENDING purchases are listed too, only PURCHASED ones count
+            if (purchaseInfo.getProduct().equalsIgnoreCase(removeAdsProductId) && purchaseInfo.isPurchased()) {
+                return purchaseInfo;
+            }
+        }
+        return null;
+    }
+
     private void removeAds() {
-        Button removeAdsButton = findViewById(R.id.remove_ads_button);
-        removeAdsButton.setOnClickListener(v -> billingConnector.purchase(RemoveAdsExampleActivity.this, getString(R.string.remove_ads_play_console_id)));
+        removeAdsButton = findViewById(R.id.remove_ads_button);
+        updateRemoveAdsButton();
+        removeAdsButton.setOnClickListener(v -> {
+            showPurchaseErrors = true;
+            billingConnector.purchase(RemoveAdsExampleActivity.this, getString(R.string.remove_ads_play_console_id));
+        });
+    }
+
+    private void updateRemoveAdsButton() {
+        removeAdsButton.setEnabled(!userPrefersAdFree);
+        removeAdsButton.setVisibility(userPrefersAdFree ? View.GONE : View.VISIBLE);
     }
 }

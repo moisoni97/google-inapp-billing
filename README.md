@@ -16,7 +16,7 @@ It supports: in-app purchases (both consumable and non-consumable) and subscript
 > [!TIP]  
 > **This vs. RevenueCat**
 >
-> **Use this library if:** You are building a game or app that relies on simple, one-time purchases (e.g., buying consumable coins, removing ads, or unlocking a premium version). This library is lightweight, zero-dependency, and handles the Google Play Billing lifecycle perfectly for these use cases.
+> **Use this library if:** You are building a game or app that relies on simple, one-time purchases (e.g., buying consumable coins, removing ads, or unlocking a premium version). This library is lightweight, written in pure Java, depends only on Google Play Billing and AndroidX, and handles the Google Play Billing lifecycle for these use cases.
 >
 > **Use RevenueCat if:** Your core business model revolves around **Subscriptions**. Managing subscription lifecycles (grace periods, pauses, cross-platform syncing, and server-side receipt validation) purely on-device is highly prone to edge cases. For robust, production-ready subscriptions, I highly recommend using a dedicated service like [RevenueCat](https://www.revenuecat.com/) instead.
 
@@ -66,7 +66,7 @@ allprojects {
 
 ```gradle
 dependencies {
-    implementation 'com.github.moisoni97:google-inapp-billing:2.0.0'
+    implementation 'com.github.moisoni97:google-inapp-billing:2.0.1'
 }
 ```
 
@@ -108,7 +108,8 @@ billingConnector.setBillingEventListener(new BillingEventListener() {
   public void onPurchasedProductsFetched(@NonNull ProductType productType, @NonNull List<PurchaseInfo> purchases) {
     /*
      * Provides a list with currently owned products.
-     * Note: This callback will be triggered separately for ProductType.INAPP and ProductType.SUBS.
+     * Note: This callback is triggered separately for ProductType.INAPP and ProductType.SUBS,
+     * each only when product IDs of that type are configured (and SUBS only when supported on the device).
      * It is called even when no purchased products are returned.
      *
      * It is triggered after connecting and again every time purchases are refreshed
@@ -182,8 +183,10 @@ billingConnector.setBillingEventListener(new BillingEventListener() {
 
     /*
      * Errors are also reported for the connection, not only for purchases.
-     * A failed connection is retried automatically, so the same error can be reported again
-     * (e.g. while the device is offline). Avoid showing a dialog for every error.
+     * Transient connection errors (SERVICE_UNAVAILABLE, CLIENT_DISCONNECTED, NETWORK_ERROR, ERROR)
+     * are retried automatically, so the same error can be reported again (e.g. while the device is offline).
+     * Permanent errors (such as BILLING_UNAVAILABLE, PLAY_STORE_NOT_INSTALLED, FEATURE_NOT_SUPPORTED,
+     * or DEVELOPER_ERROR) are not retried. Avoid showing a dialog for every error.
      */
 
     switch (response.getErrorType()) {
@@ -427,9 +430,9 @@ Inside callbacks such as `onProductsPurchased`, `onPurchaseAcknowledged`, or `on
 | `productInfo.getProduct()` | Returns the product ID. |
 | `productInfo.getTitle()` / `getName()` / `getDescription()` | Returns the title, name and description set in Play Console. `getTitle()` also contains the app name in parentheses (e.g. `100 Coins (My App)`), `getName()` doesn't. |
 | `productInfo.getSkuProductType()` | Returns `CONSUMABLE`, `NON_CONSUMABLE` or `SUBSCRIPTION`. |
-| `productInfo.getOneTimePurchaseOfferFormattedPrice()` | Returns the formatted price of an in-app product (e.g. `$0.99`). **`null` for subscriptions.** |
-| `productInfo.getOneTimePurchaseOfferPriceAmountMicros()` | Returns the price in micro-units (1,000,000 micro-units = 1 unit of the currency). `0` for subscriptions. |
-| `productInfo.getOneTimePurchaseOfferPriceCurrencyCode()` | Returns the ISO 4217 currency code (e.g. `USD`). **`null` for subscriptions.** |
+| `productInfo.getOneTimePurchaseOfferFormattedPrice()` | Returns the formatted price of the default one-time purchase offer (e.g. `$0.99`). **`null` for subscriptions.** |
+| `productInfo.getOneTimePurchaseOfferPriceAmountMicros()` | Returns the price in micro-units of the default one-time purchase offer (1,000,000 micro-units = 1 unit of the currency). `0` for subscriptions. |
+| `productInfo.getOneTimePurchaseOfferPriceCurrencyCode()` | Returns the ISO 4217 currency code of the default one-time purchase offer (e.g. `USD`). **`null` for subscriptions.** |
 | `productInfo.getSubscriptionOfferDetails()` | Returns the base plans and offers of a subscription the user is eligible for (empty for in-app products). |
 | `productInfo.getProductDetails()` | Returns the original Play Billing `ProductDetails` object. |
 
@@ -483,15 +486,15 @@ protected void onDestroy() {
 }
 ```
 
-A released instance can't be connected again. Create a new `BillingConnector` if you need one later.
+`release()` is safe to call from any thread and prevents any further callbacks from being delivered. A released instance can't be connected again; create a new `BillingConnector` if you need one later.
 
 # Kotlin
 
-`Kotlin` is interoperable with `Java` and vice versa. This library works without any issues in `Kotlin` projects.
+Kotlin is interoperable with Java and this library works directly in Kotlin projects.
 
-Getters that can return `null` are annotated with `@Nullable`, so Kotlin sees them as nullable types (e.g. `productInfo.oneTimePurchaseOfferFormattedPrice` is a `String?`).
+All public APIs are annotated with `@NonNull` and `@Nullable`, so Kotlin sees exact non-null and nullable types without platform types (e.g. `productInfo.oneTimePurchaseOfferFormattedPrice` is `String?`, while `productInfo.product` is `String`).
 
-The sample app provides an example for `Kotlin` users.
+The sample app provides an example for Kotlin users.
 
 # Sample App
 

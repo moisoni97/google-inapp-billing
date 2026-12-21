@@ -20,7 +20,6 @@ import games.moisoni.google_iab.BillingConnector;
 import games.moisoni.google_iab.listener.BillingEventListener;
 import games.moisoni.google_iab.status.PurchasedResult;
 import games.moisoni.google_iab.type.ProductType;
-import games.moisoni.google_iab.status.SupportState;
 import games.moisoni.google_iab.model.BillingResponse;
 import games.moisoni.google_iab.model.ProductInfo;
 import games.moisoni.google_iab.model.PurchaseInfo;
@@ -93,12 +92,9 @@ public class JavaSampleActivity extends AppCompatActivity {
                  * and again after the connection is re-established
                  * */
 
-                String product;
-                String price;
-
                 for (ProductInfo productInfo : productDetails) {
-                    product = productInfo.getProduct();
-                    price = productInfo.getOneTimePurchaseOfferFormattedPrice();
+                    String product = productInfo.getProduct();
+                    String price = productInfo.getOneTimePurchaseOfferFormattedPrice();
 
                     if (product.equalsIgnoreCase("consumable_id_1")) {
                         //TODO - do something
@@ -119,9 +115,10 @@ public class JavaSampleActivity extends AppCompatActivity {
             @Override
             public void onPurchasedProductsFetched(@NonNull ProductType productType, @NonNull List<PurchaseInfo> purchases) {
                 /*
-                 * This will be called even when no purchased products are returned by the API
+                 * Triggered separately for INAPP and SUBS when product IDs of that type are configured
+                 * (and SUBS only when supported on the device). Called even when no purchased products are returned
                  *
-                 * It is triggered after connecting and again every time purchases are refreshed
+                 * Triggered after connecting and again every time purchases are refreshed
                  * (each time the activity resumes, or when refreshPurchases() is called)
                  * */
 
@@ -129,19 +126,20 @@ public class JavaSampleActivity extends AppCompatActivity {
                     case INAPP:
                         // Triggered for in-app (one-time) purchases
                         //TODO - restore non-consumable purchases
+                        Log.d("BillingConnector", "Purchased in-app products fetched");
                         break;
                     case SUBS:
                         // Triggered for subscription products
                         //TODO - restore subscriptions
+                        Log.d("BillingConnector", "Purchased subscriptions fetched");
                         break;
                     case COMBINED:
                         // Never passed to this callback, new purchases are delivered to onProductsPurchased
                         break;
                 }
 
-                String product;
                 for (PurchaseInfo purchaseInfo : purchases) {
-                    product = purchaseInfo.getProduct();
+                    String product = purchaseInfo.getProduct();
 
                     /*
                      * Restore entitlements only for NON-CONSUMABLE products and SUBSCRIPTIONS that are PURCHASED and acknowledged
@@ -169,12 +167,9 @@ public class JavaSampleActivity extends AppCompatActivity {
                  * Grant it in onPurchaseAcknowledged (non-consumables, subscriptions) or onPurchaseConsumed (consumables)
                  * */
 
-                String product;
-                String purchaseToken;
-
                 for (PurchaseInfo purchaseInfo : purchases) {
-                    product = purchaseInfo.getProduct();
-                    purchaseToken = purchaseInfo.getPurchaseToken();
+                    String product = purchaseInfo.getProduct();
+                    String purchaseToken = purchaseInfo.getPurchaseToken();
 
                     if (product.equalsIgnoreCase("consumable_id_1")) {
                         //TODO - do something
@@ -253,8 +248,17 @@ public class JavaSampleActivity extends AppCompatActivity {
                 Toast.makeText(JavaSampleActivity.this, "Product query error: " + response.getDebugMessage(), Toast.LENGTH_SHORT).show();
             }
 
+            @SuppressWarnings("DuplicateBranchesInSwitch")
             @Override
             public void onBillingError(@NonNull BillingConnector billingConnector, @NonNull BillingResponse response) {
+                /*
+                 * Errors are also reported for the connection, not only for purchases
+                 * Only transient connection errors (SERVICE_UNAVAILABLE, CLIENT_DISCONNECTED, NETWORK_ERROR, ERROR)
+                 * are retried automatically. Permanent errors (such as BILLING_UNAVAILABLE, PLAY_STORE_NOT_INSTALLED,
+                 * FEATURE_NOT_SUPPORTED, or DEVELOPER_ERROR) are not retried
+                 * Because transient connection errors can be reported again while retrying (e.g. while offline),
+                 * avoid showing a dialog for every error
+                 * */
                 switch (response.getErrorType()) {
                     case CLIENT_NOT_READY:
                         //TODO - client is not ready yet
@@ -422,16 +426,19 @@ public class JavaSampleActivity extends AppCompatActivity {
          *
          * To check device-support for subscriptions (not all devices support subscriptions)
          * */
-        SupportState subscriptionSupport = billingConnector.isSubscriptionSupported();
-        if (subscriptionSupport == SupportState.SUPPORTED) {
-            //TODO - do something
-            Log.d("BillingConnector", "Device subscription support: SUPPORTED");
-        } else if (subscriptionSupport == SupportState.NOT_SUPPORTED) {
-            //TODO - do something
-            Log.d("BillingConnector", "Device subscription support: NOT_SUPPORTED");
-        } else if (subscriptionSupport == SupportState.DISCONNECTED) {
-            //TODO - do something
-            Log.d("BillingConnector", "Device subscription support: client DISCONNECTED");
+        switch (billingConnector.isSubscriptionSupported()) {
+            case SUPPORTED:
+                //TODO - do something
+                Log.d("BillingConnector", "Device subscription support: SUPPORTED");
+                break;
+            case NOT_SUPPORTED:
+                //TODO - do something
+                Log.d("BillingConnector", "Device subscription support: NOT_SUPPORTED");
+                break;
+            case DISCONNECTED:
+                //TODO - do something
+                Log.d("BillingConnector", "Device subscription support: client DISCONNECTED");
+                break;
         }
 
         /*
@@ -440,19 +447,23 @@ public class JavaSampleActivity extends AppCompatActivity {
          * To synchronously check a purchase state
          * */
         for (ProductInfo productInfo : fetchedProducts.values()) {
-            PurchasedResult purchasedResult = billingConnector.isPurchased(productInfo);
-            if (purchasedResult == PurchasedResult.YES) {
-                //TODO - do something
-                Log.d("BillingConnector", "The product: " + productInfo.getProduct() + " is purchased");
-            } else if (purchasedResult == PurchasedResult.NO) {
-                //TODO - do something
-                Log.d("BillingConnector", "The product: " + productInfo.getProduct() + " is not purchased");
-            } else if (purchasedResult == PurchasedResult.CLIENT_NOT_READY) {
-                //TODO - do something
-                Log.d("BillingConnector", "Cannot check: " + productInfo.getProduct() + " because client is not ready");
-            } else if (purchasedResult == PurchasedResult.PURCHASED_PRODUCTS_NOT_FETCHED_YET) {
-                //TODO - do something
-                Log.d("BillingConnector", "Cannot check: " + productInfo.getProduct() + " because purchased products are not fetched yet");
+            switch (billingConnector.isPurchased(productInfo)) {
+                case YES:
+                    //TODO - do something
+                    Log.d("BillingConnector", "The product: " + productInfo.getProduct() + " is purchased");
+                    break;
+                case NO:
+                    //TODO - do something
+                    Log.d("BillingConnector", "The product: " + productInfo.getProduct() + " is not purchased");
+                    break;
+                case CLIENT_NOT_READY:
+                    //TODO - do something
+                    Log.d("BillingConnector", "Cannot check: " + productInfo.getProduct() + " because client is not ready");
+                    break;
+                case PURCHASED_PRODUCTS_NOT_FETCHED_YET:
+                    //TODO - do something
+                    Log.d("BillingConnector", "Cannot check: " + productInfo.getProduct() + " because purchased products are not fetched yet");
+                    break;
             }
         }
 

@@ -29,8 +29,9 @@ public interface BillingEventListener {
     /**
      * Callback will be triggered when owned purchases are queried from Google Play
      * <p>
-     * Triggered separately for INAPP and SUBS (SUBS only on devices that support subscriptions), after connecting
-     * and again on every purchases refresh (each résumé when a Lifecycle was provided, or refreshPurchases())
+     * Triggered separately for INAPP and SUBS, each only when product IDs of that type are configured
+     * (and SUBS only on devices that support subscriptions), after connecting and again on every
+     * purchases refresh (each resume when a Lifecycle was provided, or refreshPurchases())
      * Also triggered when no purchases are owned
      * <p>
      * The list also contains PENDING purchases and purchases that are not acknowledged yet (with autoAcknowledge() / autoConsume()
