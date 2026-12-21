@@ -81,7 +81,50 @@ import games.moisoni.google_iab.model.PurchaseInfo;
  */
 public class BillingConnector implements DefaultLifecycleObserver {
 
-    private final Handler uiHandler;
+    interface MainThreadScheduler {
+        void post(@NonNull Runnable runnable);
+
+        void postDelayed(@NonNull Runnable runnable, long delayMillis);
+
+        void removeCallbacks(@NonNull Runnable runnable);
+
+        void removeCallbacksAndMessages(@Nullable Object token);
+
+        boolean isMainThread();
+    }
+
+    private static final class AndroidMainThreadScheduler implements MainThreadScheduler {
+        private final Handler handler = new Handler(Looper.getMainLooper());
+
+        @Override
+        public void post(@NonNull Runnable runnable) {
+            handler.post(runnable);
+        }
+
+        @Override
+        public void postDelayed(@NonNull Runnable runnable, long delayMillis) {
+            handler.postDelayed(runnable, delayMillis);
+        }
+
+        @Override
+        public void removeCallbacks(@NonNull Runnable runnable) {
+            handler.removeCallbacks(runnable);
+        }
+
+        @Override
+        public void removeCallbacksAndMessages(@Nullable Object token) {
+            handler.removeCallbacksAndMessages(token);
+        }
+
+        @Override
+        public boolean isMainThread() {
+            return Looper.myLooper() == Looper.getMainLooper();
+        }
+    }
+
+    private final MainThreadScheduler mainThreadScheduler;
+    @Nullable
+    private final Boolean playStoreAvailabilityOverride;
 
     private static final String TAG = "BillingConnector";
     private static final int defaultResponseCode = 99; // Custom response code not used by the official BillingClient API
@@ -176,8 +219,27 @@ public class BillingConnector implements DefaultLifecycleObserver {
     public BillingConnector(@NonNull Context context, @Nullable String base64Key, @Nullable Lifecycle lifecycle) {
         this.context = context.getApplicationContext();
         this.base64Key = base64Key;
-        this.uiHandler = new Handler(Looper.getMainLooper());
+        this.mainThreadScheduler = new AndroidMainThreadScheduler();
+        this.playStoreAvailabilityOverride = null;
         this.init();
+
+        if (lifecycle != null) {
+            this.lifecycleRef.set(lifecycle);
+            lifecycle.addObserver(this);
+        }
+    }
+
+    BillingConnector(@Nullable Context context,
+                     @Nullable String base64Key,
+                     @Nullable Lifecycle lifecycle,
+                     @NonNull BillingClient billingClient,
+                     @NonNull MainThreadScheduler mainThreadScheduler,
+                     @Nullable Boolean playStoreInstalled) {
+        this.context = context != null ? context.getApplicationContext() : null;
+        this.base64Key = base64Key;
+        this.mainThreadScheduler = mainThreadScheduler;
+        this.playStoreAvailabilityOverride = playStoreInstalled;
+        this.billingClient = billingClient;
 
         if (lifecycle != null) {
             this.lifecycleRef.set(lifecycle);
@@ -204,7 +266,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Also receives the errors returned immediately by BillingClient.launchBillingFlow()
      * (Play Billing posts them here as well), so this is the only place where purchase flow errors are reported
      */
-    private void onPurchasesUpdated(@NonNull BillingResult billingResult, List<Purchase> purchases) {
+    void onPurchasesUpdated(@NonNull BillingResult billingResult, @Nullable List<Purchase> purchases) {
         int responseCode = billingResult.getResponseCode();
 
         if (responseCode == OK) {
@@ -410,7 +472,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
     /**
      * Maps Google Billing response codes to ErrorType
      */
-    private ErrorType findErrorType(int responseCode) {
+    ErrorType findErrorType(int responseCode) {
         switch (responseCode) {
             case USER_CANCELED:
                 return ErrorType.USER_CANCELED;
@@ -468,7 +530,10 @@ public class BillingConnector implements DefaultLifecycleObserver {
         }
 
         if (!playStoreVerified) {
-            if (!isPlayStoreInstalled(context)) {
+            boolean playStoreInstalled = playStoreAvailabilityOverride != null
+                    ? playStoreAvailabilityOverride
+                    : isPlayStoreInstalled(context);
+            if (!playStoreInstalled) {
                 isConnecting.set(false);
                 postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PLAY_STORE_NOT_INSTALLED,
                         "Google Play Store is not installed", BILLING_UNAVAILABLE)));
@@ -505,7 +570,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
         }
 
         Log("Billing service: connecting...");
-        findUiHandler().removeCallbacks(retryConnectRunnable);
+        mainThreadScheduler.removeCallbacks(retryConnectRunnable);
         try {
             billingClient.startConnection(new BillingClientStateListener() {
                 @Override
@@ -553,7 +618,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
                             // Reset the reconnect timer on successful connection
                             reconnectMilliseconds.set(RECONNECT_TIMER_START_MILLISECONDS);
-                            findUiHandler().removeCallbacks(retryConnectRunnable);
+                            mainThreadScheduler.removeCallbacks(retryConnectRunnable);
 
                             // Query consumable and non-consumable product details
                             if (!productInAppList.isEmpty()) {
@@ -715,8 +780,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
                 return;
             }
             long currentDelay = reconnectMilliseconds.get();
-            findUiHandler().removeCallbacks(retryConnectRunnable);
-            findUiHandler().postDelayed(retryConnectRunnable, currentDelay);
+            mainThreadScheduler.removeCallbacks(retryConnectRunnable);
+            mainThreadScheduler.postDelayed(retryConnectRunnable, currentDelay);
         }
     }
 
@@ -829,7 +894,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @param statusCode - is the UnfetchedProduct status code, or null if Play Billing did not report the product
      */
     @NonNull
-    private String findUnfetchedProductReason(@Nullable Integer statusCode) {
+    String findUnfetchedProductReason(@Nullable Integer statusCode) {
         if (statusCode == null) {
             return "not found. Make sure it is configured correctly in the Play Console";
         }
@@ -1833,7 +1898,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return;
         }
 
-        findUiHandler().post(() -> {
+        mainThreadScheduler.post(() -> {
             if (isReleased) {
                 return;
             }
@@ -1843,16 +1908,6 @@ public class BillingConnector implements DefaultLifecycleObserver {
                 action.dispatch(listener);
             }
         });
-    }
-
-    /**
-     * Returns the main thread for operations that need to be executed on the UI thread
-     * <p>
-     * BillingEventListener runs on it
-     */
-    @NonNull
-    private Handler findUiHandler() {
-        return uiHandler;
     }
 
     /**
@@ -1892,7 +1947,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
         synchronized (retryConnectRunnable) {
             if (!callbacksCleared) {
                 callbacksCleared = true;
-                uiHandler.removeCallbacksAndMessages(null);
+                mainThreadScheduler.removeCallbacksAndMessages(null);
             }
         }
 
@@ -1900,11 +1955,11 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
         Lifecycle observedLifecycle = lifecycleRef.getAndSet(null);
         if (observedLifecycle != null) {
-            if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (mainThreadScheduler.isMainThread()) {
                 observedLifecycle.removeObserver(this);
             } else {
                 // Post after removeCallbacksAndMessages(null) so the observer removal is not canceled
-                uiHandler.post(() -> observedLifecycle.removeObserver(this));
+                mainThreadScheduler.post(() -> observedLifecycle.removeObserver(this));
             }
         }
     }

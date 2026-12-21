@@ -1,6 +1,5 @@
 package games.moisoni.google_iab;
 
-import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
 
@@ -24,6 +23,27 @@ class Security {
     static final private String KEY_FACTORY_ALGORITHM = "RSA";
     static final private String SIGNATURE_ALGORITHM = "SHA1withRSA";
 
+    interface Base64Decoder {
+        byte[] decode(String input);
+    }
+
+    private static final Base64Decoder DEFAULT_BASE64_DECODER =
+            input -> Base64.decode(input, Base64.DEFAULT);
+
+    private static volatile Base64Decoder base64Decoder = DEFAULT_BASE64_DECODER;
+
+    static void setBase64DecoderForTest(Base64Decoder decoder) {
+        base64Decoder = decoder != null ? decoder : DEFAULT_BASE64_DECODER;
+    }
+
+    static void resetBase64DecoderForTest() {
+        base64Decoder = DEFAULT_BASE64_DECODER;
+    }
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
+    }
+
     /**
      * Verifies that the data was signed with the given signature using a pre-decoded public key.
      *
@@ -33,7 +53,7 @@ class Security {
      * @param shouldLog  whether verification failures should be printed to logcat
      */
     static boolean verifyPurchase(PublicKey publicKey, String signedData, String signature, boolean shouldLog) {
-        if (publicKey == null || TextUtils.isEmpty(signedData) || TextUtils.isEmpty(signature)) {
+        if (publicKey == null || isEmpty(signedData) || isEmpty(signature)) {
             if (shouldLog) Log.w(TAG, "Purchase verification failed: missing data.");
             return false;
         }
@@ -48,8 +68,11 @@ class Security {
      *                     is invalid
      */
     static PublicKey generatePublicKey(String encodedPublicKey) throws IOException {
+        if (isEmpty(encodedPublicKey)) {
+            throw new IOException("Encoded public key is null or empty");
+        }
         try {
-            byte[] decodedKey = Base64.decode(encodedPublicKey, Base64.DEFAULT);
+            byte[] decodedKey = base64Decoder.decode(encodedPublicKey);
             KeyFactory keyFactory = KeyFactory.getInstance(KEY_FACTORY_ALGORITHM);
             return keyFactory.generatePublic(new X509EncodedKeySpec(decodedKey));
         } catch (NoSuchAlgorithmException e) {
@@ -76,7 +99,7 @@ class Security {
     static private boolean verify(PublicKey publicKey, String signedData, String signature, boolean shouldLog) {
         byte[] signatureBytes;
         try {
-            signatureBytes = Base64.decode(signature, Base64.DEFAULT);
+            signatureBytes = base64Decoder.decode(signature);
         } catch (IllegalArgumentException e) {
             if (shouldLog) Log.w(TAG, "Base64 decoding failed.");
             return false;
