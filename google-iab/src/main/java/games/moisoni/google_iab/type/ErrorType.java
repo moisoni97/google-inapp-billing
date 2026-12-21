@@ -6,7 +6,9 @@ package games.moisoni.google_iab.type;
  * BillingResponse.getResponseCode() is the Play Billing response code (BillingClient.BillingResponseCode),
  * or 99 when the error was detected by the library itself
  * <p>
- * A failed connection is retried automatically with exponential backoff (except PLAY_STORE_NOT_INSTALLED)
+ * A connection failure caused by a transient error (SERVICE_UNAVAILABLE, CLIENT_DISCONNECTED, NETWORK_ERROR, ERROR)
+ * is retried automatically with exponential backoff; permanent failures (PLAY_STORE_NOT_INSTALLED, BILLING_UNAVAILABLE,
+ * FEATURE_NOT_SUPPORTED, DEVELOPER_ERROR) are not retried
  */
 public enum ErrorType {
     /**
@@ -61,7 +63,7 @@ public enum ErrorType {
      */
     FETCH_PURCHASED_PRODUCTS_ERROR,
     /**
-     * A product details query failed or returned no products, the connection could not be started,
+     * A product details query returned no products, the connection could not be started,
      * the subscriptions page could not be opened, or Play Billing returned a response code without a dedicated type
      */
     BILLING_ERROR,
@@ -90,7 +92,7 @@ public enum ErrorType {
     /**
      * Incorrect use of the API (Play Billing DEVELOPER_ERROR), or an invalid argument detected by the library:
      * a null or empty product ID or purchase token, a finishing Activity, an invalid offer index or base plan ID,
-     * purchase() called with a subscription or subscribe(activity, productId, basePlanId, offerId) with an in-app product
+     * purchase() called with a subscription or subscribe() called with an in-app product
      */
     DEVELOPER_ERROR,
     /**

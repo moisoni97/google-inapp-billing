@@ -6,6 +6,7 @@ import androidx.annotation.Nullable;
 import com.android.billingclient.api.AccountIdentifiers;
 import com.android.billingclient.api.Purchase;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -66,18 +67,33 @@ public class PurchaseInfo {
         this.product = product;
         this.skuProductType = skuProductType;
         this.accountIdentifiers = purchase.getAccountIdentifiers();
-        this.products = Collections.unmodifiableList(purchase.getProducts());
+
+        List<Purchase.Product> purchaseProducts = purchase.getProductsList();
+        List<String> productIds = new ArrayList<>(purchaseProducts.size());
+        Purchase.Product matchedProduct = null;
+
+        for (Purchase.Product purchaseProduct : purchaseProducts) {
+            String productId = purchaseProduct.getProductId();
+            productIds.add(productId);
+            if (matchedProduct == null && productId.equals(product)) {
+                matchedProduct = purchaseProduct;
+            }
+        }
+
+        int productQuantity = matchedProduct != null ? matchedProduct.getQuantity() : 1;
+
+        this.products = Collections.unmodifiableList(productIds);
         this.orderId = purchase.getOrderId();
         this.purchaseToken = purchase.getPurchaseToken();
         this.originalJson = purchase.getOriginalJson();
         this.developerPayload = purchase.getDeveloperPayload();
         this.packageName = purchase.getPackageName();
         this.signature = purchase.getSignature();
-        this.quantity = purchase.getQuantity();
+        this.quantity = productQuantity > 0 ? productQuantity : 1;
         this.purchaseState = purchase.getPurchaseState();
         this.purchaseTime = purchase.getPurchaseTime();
         this.isAcknowledged = purchase.isAcknowledged();
-        this.isAutoRenewing = purchase.isAutoRenewing();
+        this.isAutoRenewing = matchedProduct != null && Boolean.TRUE.equals(matchedProduct.isAutoRenewing());
     }
 
     /**
@@ -189,7 +205,7 @@ public class PurchaseInfo {
     }
 
     /**
-     * Returns the purchased quantity
+     * Returns the purchased quantity of this product
      * <p>
      * Greater than 1 only for products with multi-quantity purchases enabled in Play Console
      */
@@ -224,7 +240,7 @@ public class PurchaseInfo {
     }
 
     /**
-     * Returns whether the subscription renews automatically
+     * Returns whether this subscription product renews automatically
      * <p>
      * False once the user canceled it (it stays active until the end of the paid period), and for in-app products
      */

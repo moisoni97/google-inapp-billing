@@ -83,8 +83,6 @@ public class BillingConnector implements DefaultLifecycleObserver {
     private static final String TAG = "BillingConnector";
     private static final int defaultResponseCode = 99; // Custom response code not used by the official BillingClient API
 
-    private static final int notAnOffer = -1;
-
     private static final long RECONNECT_TIMER_START_MILLISECONDS = 1000L;
     private static final long RECONNECT_TIMER_MAX_TIME_MILLISECONDS = 1000L * 60L * 15L;
     private final AtomicLong reconnectMilliseconds = new AtomicLong(RECONNECT_TIMER_START_MILLISECONDS);
@@ -142,6 +140,18 @@ public class BillingConnector implements DefaultLifecycleObserver {
     private volatile boolean fetchedInAppPurchases = false;
     private volatile boolean fetchedSubsPurchases = false;
 
+    private final Runnable retryConnectRunnable = () -> {
+        if (isReleased || isConnected || isConnecting.get()) {
+            return;
+        }
+        long currentVal, newVal;
+        do {
+            currentVal = reconnectMilliseconds.get();
+            newVal = Math.min(currentVal * 2, RECONNECT_TIMER_MAX_TIME_MILLISECONDS);
+        } while (!reconnectMilliseconds.compareAndSet(currentVal, newVal));
+        connect();
+    };
+
     /**
      * BillingConnector public constructor
      * <p>
@@ -171,6 +181,9 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * To initialize BillingConnector
      */
     private void init() {
+        // Intentionally not calling enableAutoServiceReconnection(): in Play Billing 9 it reconnects
+        // lazily on API calls and makes isReady() return true even while disconnected, which conflicts
+        // with BillingConnector's isConnected state, CLIENT_DISCONNECTED events, and automatic product/purchase re-sync
         billingClient = BillingClient.newBuilder(context)
                 .enablePendingPurchases(PendingPurchasesParams.newBuilder().enablePrepaidPlans().enableOneTimeProducts().build())
                 .setListener(this::onPurchasesUpdated)
@@ -314,7 +327,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return false;
         }
 
-        if (productId == null || productId.trim().isEmpty()) {
+        if (isNullOrBlank(productId)) {
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
                     "Product ID cannot be null or empty", defaultResponseCode)));
             return false;
@@ -351,13 +364,20 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return false;
         }
 
-        String purchaseToken = purchaseInfo.getPurchaseToken();
-        if (purchaseToken == null || purchaseToken.trim().isEmpty()) {
+        if (isNullOrBlank(purchaseInfo.getPurchaseToken())) {
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
                     "Purchase token cannot be null or empty", defaultResponseCode)));
             return false;
         }
         return true;
+    }
+
+    private static boolean isNullOrBlank(@Nullable String value) {
+        return value == null || value.trim().isEmpty();
+    }
+
+    private static boolean isInvalidActivity(@Nullable Activity activity) {
+        return activity == null || activity.isFinishing() || activity.isDestroyed();
     }
 
     /**
@@ -457,6 +477,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
         }
 
         Log("Billing service: connecting...");
+        findUiHandler().removeCallbacks(retryConnectRunnable);
         try {
             billingClient.startConnection(new BillingClientStateListener() {
                 @Override
@@ -505,6 +526,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
                             // Reset the reconnect timer on successful connection
                             reconnectMilliseconds.set(RECONNECT_TIMER_START_MILLISECONDS);
+                            findUiHandler().removeCallbacks(retryConnectRunnable);
 
                             // Query consumable and non-consumable product details
                             if (!productInAppList.isEmpty()) {
@@ -516,17 +538,24 @@ public class BillingConnector implements DefaultLifecycleObserver {
                                 queryProductDetails(SUBS, productSubsList, generation);
                             }
                             break;
+                        case SERVICE_UNAVAILABLE:
+                        case SERVICE_DISCONNECTED:
+                        case NETWORK_ERROR:
+                        case ERROR:
+                            Log("Billing service: transient setup error -> " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
+                            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
+                                    new BillingResponse(findErrorType(billingResult.getResponseCode()), billingResult)));
+                            retryBillingClientConnection();
+                            break;
                         case BILLING_UNAVAILABLE:
                             Log("Billing service: unavailable");
                             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
                                     new BillingResponse(ErrorType.BILLING_UNAVAILABLE, billingResult)));
-                            retryBillingClientConnection();
                             break;
                         default:
                             Log("Billing service: error -> " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
                             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
                                     new BillingResponse(findErrorType(billingResult.getResponseCode()), billingResult)));
-                            retryBillingClientConnection();
                             break;
                     }
                 }
@@ -539,6 +568,21 @@ public class BillingConnector implements DefaultLifecycleObserver {
         }
 
         return this;
+    }
+
+    /**
+     * Returns whether any in-app (consumable or non-consumable) product IDs are configured
+     */
+    private boolean hasInAppProducts() {
+        return (consumableIds != null && !consumableIds.isEmpty())
+                || (nonConsumableIds != null && !nonConsumableIds.isEmpty());
+    }
+
+    /**
+     * Returns whether any subscription product IDs are configured
+     */
+    private boolean hasSubsProducts() {
+        return subscriptionIds != null && !subscriptionIds.isEmpty();
     }
 
     /**
@@ -612,15 +656,15 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return;
         }
 
+        int generation = connectionGeneration.get();
+
         if (queryCount == 0) {
             Log("Refresh purchases: querying owned purchases...");
-            fetchPurchasedProducts();
+            fetchPurchasedProducts(generation);
             return;
         }
 
         Log("Refresh purchases: re-running failed product details queries...");
-
-        int generation = connectionGeneration.get();
 
         if (shouldQueryInApp) {
             queryProductDetails(INAPP, productInAppList, generation);
@@ -636,21 +680,14 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Max out at the time specified by RECONNECT_TIMER_MAX_TIME_MILLISECONDS (15 minutes)
      */
     private void retryBillingClientConnection() {
-        if (isReleased) {
-            return;
-        }
-        long currentDelay = reconnectMilliseconds.get();
-        findUiHandler().postDelayed(() -> {
-            if (!isReleased) {
-                connect();
+        synchronized (retryConnectRunnable) {
+            if (isReleased) {
+                return;
             }
-        }, currentDelay);
-
-        long currentVal, newVal;
-        do {
-            currentVal = reconnectMilliseconds.get();
-            newVal = Math.min(currentVal * 2, RECONNECT_TIMER_MAX_TIME_MILLISECONDS);
-        } while (!reconnectMilliseconds.compareAndSet(currentVal, newVal));
+            long currentDelay = reconnectMilliseconds.get();
+            findUiHandler().removeCallbacks(retryConnectRunnable);
+            findUiHandler().postDelayed(retryConnectRunnable, currentDelay);
+        }
     }
 
     /**
@@ -673,7 +710,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
         billingClient.queryProductDetailsAsync(productDetailsParams, (billingResult, productDetailsResult) -> {
             // A reconnection happened since this query was sent, the new connection runs its own queries
-            if (generation != connectionGeneration.get()) {
+            if (isReleased || generation != connectionGeneration.get()) {
                 Log("Query Product Details: ignoring a response from a previous connection");
                 return;
             }
@@ -736,13 +773,13 @@ public class BillingConnector implements DefaultLifecycleObserver {
             } else {
                 Log("Query Product Details: failed with response code: " + billingResult.getResponseCode());
                 postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
-                        new BillingResponse(ErrorType.BILLING_ERROR, billingResult)));
+                        new BillingResponse(findErrorType(billingResult.getResponseCode()), billingResult)));
             }
 
             // Always unblock the pipeline when a query finishes (success, empty, or error)
             // Unblock the pipeline even if this specific query failed (API response code is not OK)
             if (productDetailsQueriesPending.decrementAndGet() == 0) {
-                fetchPurchasedProducts();
+                fetchPurchasedProducts(generation);
             }
         });
     }
@@ -831,51 +868,45 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
     /**
      * Returns purchases details for currently owned items without a network request
+     *
+     * @param generation - is the connection generation the query belongs to, responses from an earlier one are ignored
      */
-    private void fetchPurchasedProducts() {
-        if (billingClient.isReady()) {
-            SupportState subsSupportState = isSubscriptionSupported();
-            boolean isSubsSupported = subsSupportState == SupportState.SUPPORTED;
+    private void fetchPurchasedProducts(int generation) {
+        if (isReleased || generation != connectionGeneration.get()) {
+            return;
+        }
 
-            // Devices without subscription support cannot own subscriptions
-            if (subsSupportState == SupportState.NOT_SUPPORTED) {
-                fetchedSubsPurchases = true;
-            }
+        boolean hasInApp = hasInAppProducts();
+        boolean hasSubs = hasSubsProducts();
 
-            billingClient.queryPurchasesAsync(
-                    QueryPurchasesParams.newBuilder().setProductType(INAPP).build(),
-                    (billingResult, purchases) -> {
-                        if (billingResult.getResponseCode() == OK) {
-                            if (purchases.isEmpty()) {
-                                Log("Query IN-APP Purchases: the list is empty");
-                            } else {
-                                Log("Query IN-APP Purchases: data found and progress");
+        // Mark unconfigured types as fetched so isPurchased() does not stay stuck returning PURCHASED_PRODUCTS_NOT_FETCHED_YET
+        if (!hasInApp) {
+            fetchedInAppPurchases = true;
+        }
+        if (!hasSubs) {
+            fetchedSubsPurchases = true;
+        }
+
+        if (billingClient != null && billingClient.isReady()) {
+            if (hasInApp) {
+                billingClient.queryPurchasesAsync(
+                        QueryPurchasesParams.newBuilder().setProductType(INAPP).build(),
+                        (billingResult, purchases) -> {
+                            if (isReleased || generation != connectionGeneration.get()) {
+                                Log("Query IN-APP Purchases: ignoring a response from a previous connection");
+                                return;
                             }
 
-                            processPurchases(ProductType.INAPP, purchases, true);
-                        } else {
-                            Log("Query IN-APP Purchases: failed with response code: " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
-                            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
-                                    new BillingResponse(ErrorType.FETCH_PURCHASED_PRODUCTS_ERROR, billingResult)));
-                        }
-                    }
-            );
-
-            // Query subscription purchases for supported devices
-            if (isSubsSupported) {
-                billingClient.queryPurchasesAsync(
-                        QueryPurchasesParams.newBuilder().setProductType(SUBS).build(),
-                        (billingResult, purchases) -> {
                             if (billingResult.getResponseCode() == OK) {
                                 if (purchases.isEmpty()) {
-                                    Log("Query SUBS Purchases: the list is empty");
+                                    Log("Query IN-APP Purchases: the list is empty");
                                 } else {
-                                    Log("Query SUBS Purchases: data found and progress");
+                                    Log("Query IN-APP Purchases: data found and progress");
                                 }
 
-                                processPurchases(ProductType.SUBS, purchases, true);
+                                processPurchases(ProductType.INAPP, purchases, true);
                             } else {
-                                Log("Query SUBS Purchases: failed with response code: " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
+                                Log("Query IN-APP Purchases: failed with response code: " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
                                 postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
                                         new BillingResponse(ErrorType.FETCH_PURCHASED_PRODUCTS_ERROR, billingResult)));
                             }
@@ -883,6 +914,38 @@ public class BillingConnector implements DefaultLifecycleObserver {
                 );
             }
 
+            // Query subscription purchases only when subscriptions are configured and supported by the device
+            if (hasSubs) {
+                SupportState subsSupportState = isSubscriptionSupported();
+                if (subsSupportState == SupportState.NOT_SUPPORTED) {
+                    // Devices without subscription support cannot own subscriptions
+                    fetchedSubsPurchases = true;
+                } else if (subsSupportState == SupportState.SUPPORTED) {
+                    billingClient.queryPurchasesAsync(
+                            QueryPurchasesParams.newBuilder().setProductType(SUBS).build(),
+                            (billingResult, purchases) -> {
+                                if (isReleased || generation != connectionGeneration.get()) {
+                                    Log("Query SUBS Purchases: ignoring a response from a previous connection");
+                                    return;
+                                }
+
+                                if (billingResult.getResponseCode() == OK) {
+                                    if (purchases.isEmpty()) {
+                                        Log("Query SUBS Purchases: the list is empty");
+                                    } else {
+                                        Log("Query SUBS Purchases: data found and progress");
+                                    }
+
+                                    processPurchases(ProductType.SUBS, purchases, true);
+                                } else {
+                                    Log("Query SUBS Purchases: failed with response code: " + billingResult.getResponseCode() + " " + billingResult.getDebugMessage());
+                                    postBillingEvent(listener -> listener.onBillingError(BillingConnector.this,
+                                            new BillingResponse(ErrorType.FETCH_PURCHASED_PRODUCTS_ERROR, billingResult)));
+                                }
+                            }
+                    );
+                }
+            }
         } else {
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.FETCH_PURCHASED_PRODUCTS_ERROR,
                     "Billing client is not ready yet", defaultResponseCode)));
@@ -893,33 +956,34 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Before using subscriptions, device-support must be checked
      * Not all devices support subscriptions
      * <p>
-     * Returns DISCONNECTED while the billing client is not connected
+     * Returns NOT_SUPPORTED when Play Billing reports FEATURE_NOT_SUPPORTED or BILLING_UNAVAILABLE,
+     * and DISCONNECTED while the billing client is not connected or when a transient error occurs
      */
     @NonNull
     public SupportState isSubscriptionSupported() {
-        if (billingClient == null || !billingClient.isReady()) {
+        if (isReleased || billingClient == null || !billingClient.isReady()) {
             Log("Subscriptions support check: client is not ready");
             return SupportState.DISCONNECTED;
         }
 
         BillingResult response = billingClient.isFeatureSupported(SUBSCRIPTIONS);
-        SupportState state;
+        int responseCode = response.getResponseCode();
 
-        switch (response.getResponseCode()) {
+        switch (responseCode) {
             case OK:
                 Log("Subscriptions support check: success");
-                state = SupportState.SUPPORTED;
-                break;
+                return SupportState.SUPPORTED;
+            case FEATURE_NOT_SUPPORTED:
+            case BILLING_UNAVAILABLE:
+                Log("Subscriptions support check: not supported -> " + responseCode + " " + response.getDebugMessage());
+                return SupportState.NOT_SUPPORTED;
             case SERVICE_DISCONNECTED:
-                Log("Subscriptions support check: disconnected. Trying to reconnect...");
-                state = SupportState.DISCONNECTED;
-                break;
+                Log("Subscriptions support check: billing service is disconnected");
+                return SupportState.DISCONNECTED;
             default:
-                Log("Subscriptions support check: error -> " + response.getResponseCode() + " " + response.getDebugMessage());
-                state = SupportState.NOT_SUPPORTED;
-                break;
+                Log("Subscriptions support check: transient error -> " + responseCode + " " + response.getDebugMessage());
+                return SupportState.DISCONNECTED;
         }
-        return state;
     }
 
     /**
@@ -934,7 +998,12 @@ public class BillingConnector implements DefaultLifecycleObserver {
                 validPurchases.add(purchase);
             } else {
                 // Report rejected purchases so a wrong license key or a tampered purchase does not fail silently
-                String rejectedProducts = purchase.getProducts().toString();
+                List<Purchase.Product> purchaseProducts = purchase.getProductsList();
+                List<String> rejectedProductIds = new ArrayList<>(purchaseProducts.size());
+                for (Purchase.Product purchaseProduct : purchaseProducts) {
+                    rejectedProductIds.add(purchaseProduct.getProductId());
+                }
+                String rejectedProducts = rejectedProductIds.toString();
                 Log("Handling purchases: signature verification failed for products: " + rejectedProducts +
                         ". Make sure the license key matches the one from Play Console");
 
@@ -949,7 +1018,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
         }
 
         for (Purchase purchase : validPurchases) {
-            for (String productId : purchase.getProducts()) {
+            for (Purchase.Product purchaseProduct : purchase.getProductsList()) {
+                String productId = purchaseProduct.getProductId();
                 ProductInfo foundProductInfo = productInfoMap.get(productId);
                 if (foundProductInfo != null) {
                     PurchaseInfo purchaseInfo = new PurchaseInfo(foundProductInfo, purchase);
@@ -1059,6 +1129,25 @@ public class BillingConnector implements DefaultLifecycleObserver {
     }
 
     /**
+     * Returns all tracked PurchaseInfo entries sharing the given purchase token, ensuring fallback is included
+     */
+    @NonNull
+    private List<PurchaseInfo> findPurchasesByToken(@NonNull String token, @NonNull PurchaseInfo fallback) {
+        List<PurchaseInfo> matchingPurchases = new ArrayList<>();
+        synchronized (purchasedProductsSync) {
+            for (PurchaseInfo entry : purchasedProductsList) {
+                if (token.equals(entry.getPurchaseToken())) {
+                    matchingPurchases.add(entry);
+                }
+            }
+        }
+        if (!matchingPurchases.contains(fallback)) {
+            matchingPurchases.add(fallback);
+        }
+        return matchingPurchases;
+    }
+
+    /**
      * Consume consumable products so that the user can buy the item again
      * <p>
      * Consumable products might be bought/consumed by users multiple times (for e.g. diamonds, coins etc.)
@@ -1067,6 +1156,9 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Only CONSUMABLE purchases in PURCHASED state are consumed. A PENDING purchase can't be consumed yet,
      * CONSUME_WARNING is reported instead. Other purchases (non-consumables, subscriptions) are ignored and only logged,
      * so every owned purchase can safely be passed to this method
+     * <p>
+     * For multi-product purchases sharing a purchase token, one consume request is sent and onPurchaseConsumed()
+     * is delivered for each product of that purchase
      * <p>
      * The result is reported through onPurchaseConsumed() or CONSUME_ERROR
      */
@@ -1079,6 +1171,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
                         Log("Handling consumables: purchase is already being consumed or was consumed: " + purchaseInfo.getProduct());
                         return;
                     }
+
+                    List<PurchaseInfo> targetPurchases = findPurchasesByToken(token, purchaseInfo);
 
                     ConsumeParams consumeParams = ConsumeParams.newBuilder()
                             .setPurchaseToken(token).build();
@@ -1096,7 +1190,9 @@ public class BillingConnector implements DefaultLifecycleObserver {
                                     }
                                 }
                             }
-                            postBillingEvent(listener -> listener.onPurchaseConsumed(purchaseInfo));
+                            for (PurchaseInfo consumedPurchase : targetPurchases) {
+                                postBillingEvent(listener -> listener.onPurchaseConsumed(consumedPurchase));
+                            }
                         } else {
                             // Allow a later retry
                             handledPurchaseTokens.remove(token);
@@ -1132,6 +1228,9 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * A PENDING purchase can't be acknowledged yet, ACKNOWLEDGE_WARNING is reported instead. Other purchases
      * (consumables, already acknowledged purchases) are ignored and only logged, so every owned purchase can safely be passed to this method
      * <p>
+     * For multi-product purchases sharing a purchase token, one acknowledge request is sent and onPurchaseAcknowledged()
+     * is delivered for each product of that purchase
+     * <p>
      * The result is reported through onPurchaseAcknowledged() or ACKNOWLEDGE_ERROR
      */
     public void acknowledgePurchase(@NonNull PurchaseInfo purchaseInfo) {
@@ -1147,12 +1246,16 @@ public class BillingConnector implements DefaultLifecycleObserver {
                                 return;
                             }
 
+                            List<PurchaseInfo> targetPurchases = findPurchasesByToken(token, purchaseInfo);
+
                             AcknowledgePurchaseParams acknowledgePurchaseParams = AcknowledgePurchaseParams.newBuilder()
                                     .setPurchaseToken(token).build();
 
                             billingClient.acknowledgePurchase(acknowledgePurchaseParams, billingResult -> {
                                 if (billingResult.getResponseCode() == OK) {
-                                    postBillingEvent(listener -> listener.onPurchaseAcknowledged(purchaseInfo));
+                                    for (PurchaseInfo acknowledgedPurchase : targetPurchases) {
+                                        postBillingEvent(listener -> listener.onPurchaseAcknowledged(acknowledgedPurchase));
+                                    }
                                 } else {
                                     // Allow a later retry
                                     handledPurchaseTokens.remove(token);
@@ -1193,48 +1296,19 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * For subscriptions, use subscribe()
      */
     public final void purchase(@NonNull Activity activity, @NonNull String productId) {
-        purchase(activity, productId, notAnOffer);
-    }
-
-    /**
-     * Called to purchase a non-consumable/consumable product
-     * <p>
-     * The offer index represents the different offers in the subscription
-     */
-    private void purchase(Activity activity, String productId, int selectedOfferIndex) {
         ProductDetails productDetails = findProductDetailsBeforePurchase(activity, productId);
         if (productDetails == null) {
             return;
         }
 
-        String offerToken = null;
-
         if (productDetails.getProductType().equals(SUBS)) {
-            // The purchase() method was called with a subscription ID
-            if (selectedOfferIndex == notAnOffer) {
-                Log("Product: " + productId + " is a subscription. Use subscribe() instead of purchase()");
-                postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
-                        "Product " + productId + " is a subscription. Use subscribe() instead of purchase()", defaultResponseCode)));
-                return;
-            }
-
-            List<ProductDetails.SubscriptionOfferDetails> offerDetails = productDetails.getSubscriptionOfferDetails();
-            if (offerDetails != null && selectedOfferIndex >= 0 && selectedOfferIndex < offerDetails.size()) {
-                // The offer index represents the different offers in the subscription
-                // Offer index is only available for subscriptions starting with Google Billing v5+
-                offerToken = offerDetails.get(selectedOfferIndex).getOfferToken();
-            }
-            // Handle invalid selectedOfferIndex for subscriptions
-            else {
-                Log("Invalid selectedOfferIndex: " + selectedOfferIndex + " for product: " + productId +
-                        ". Offer details size: " + (offerDetails != null ? offerDetails.size() : "null"));
-                postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
-                        "Invalid subscription offer index provided", defaultResponseCode)));
-                return; // Prevent proceeding with an invalid index
-            }
+            Log("Product: " + productId + " is a subscription. Use subscribe() instead of purchase()");
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
+                    "Product " + productId + " is a subscription. Use subscribe() instead of purchase()", defaultResponseCode)));
+            return;
         }
 
-        launchBillingFlow(activity, productDetails, offerToken);
+        launchBillingFlow(activity, productDetails, null);
     }
 
     /**
@@ -1244,7 +1318,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @Nullable
     private ProductDetails findProductDetailsBeforePurchase(Activity activity, String productId) {
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+        if (isInvalidActivity(activity)) {
             Log("Billing client can not launch billing flow because activity is invalid");
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
                     "Activity is null or finishing", defaultResponseCode)));
@@ -1306,7 +1380,28 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * or onBillingError() (e.g. USER_CANCELED)
      */
     public final void subscribe(@NonNull Activity activity, @NonNull String productId, int selectedOfferIndex) {
-        purchase(activity, productId, selectedOfferIndex);
+        ProductDetails productDetails = findProductDetailsBeforePurchase(activity, productId);
+        if (productDetails == null) {
+            return;
+        }
+
+        if (!productDetails.getProductType().equals(SUBS)) {
+            Log("Product: " + productId + " is not a subscription. Use purchase() instead of subscribe()");
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
+                    "Product " + productId + " is not a subscription. Use purchase() instead of subscribe()", defaultResponseCode)));
+            return;
+        }
+
+        List<ProductDetails.SubscriptionOfferDetails> offerDetails = productDetails.getSubscriptionOfferDetails();
+        if (offerDetails == null || selectedOfferIndex < 0 || selectedOfferIndex >= offerDetails.size()) {
+            Log("Invalid selectedOfferIndex: " + selectedOfferIndex + " for product: " + productId +
+                    ". Offer details size: " + (offerDetails != null ? offerDetails.size() : "null"));
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
+                    "Invalid subscription offer index provided", defaultResponseCode)));
+            return;
+        }
+
+        launchBillingFlow(activity, productDetails, offerDetails.get(selectedOfferIndex).getOfferToken());
     }
 
     /**
@@ -1319,7 +1414,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * or onBillingError() (e.g. USER_CANCELED)
      */
     public final void subscribe(@NonNull Activity activity, @NonNull String productId) {
-        purchase(activity, productId, 0);
+        subscribe(activity, productId, 0);
     }
 
     /**
@@ -1349,7 +1444,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return;
         }
 
-        if (basePlanId == null || basePlanId.trim().isEmpty()) {
+        if (isNullOrBlank(basePlanId)) {
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
                     "Base plan ID cannot be null or empty", defaultResponseCode)));
             return;
@@ -1401,7 +1496,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Opens the page of the given subscription, or the general subscriptions page when productId is null or empty
      */
     public final void unsubscribe(@NonNull Activity activity, @Nullable String productId) {
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+        if (isInvalidActivity(activity)) {
             Log("Handling subscription cancellation: invalid activity");
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
                     "Activity is null or finishing", defaultResponseCode)));
@@ -1412,7 +1507,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
             Uri.Builder subscriptionUri = Uri.parse("https://play.google.com/store/account/subscriptions").buildUpon();
 
             // Open the subscription's own page when a product ID is given, otherwise the general subscriptions page
-            if (productId != null && !productId.trim().isEmpty()) {
+            if (!isNullOrBlank(productId)) {
                 subscriptionUri.appendQueryParameter("sku", productId)
                         .appendQueryParameter("package", activity.getPackageName());
             } else {
@@ -1435,15 +1530,21 @@ public class BillingConnector implements DefaultLifecycleObserver {
     /**
      * Checks if a subscription is currently active
      * <p>
-     * Based on the purchases fetched so far, so it returns false until purchases are fetched
+     * Only matches subscription products. Based on the purchases fetched so far, so it returns false
+     * until purchases are fetched or after release()
      * Use isPurchased() to tell "not owned" apart from "not fetched yet"
      *
      * @param productId - is the subscription product ID to check
      */
     public boolean isSubscriptionActive(@Nullable String productId) {
+        if (isReleased || productId == null) {
+            return false;
+        }
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
-                if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
+                if (purchaseInfo.getSkuProductType() == SkuProductType.SUBSCRIPTION
+                        && purchaseInfo.getProduct().equals(productId)
+                        && purchaseInfo.isPurchased()) {
                     return true;
                 }
             }
@@ -1454,15 +1555,20 @@ public class BillingConnector implements DefaultLifecycleObserver {
     /**
      * Checks if a subscription is currently active and auto-renewing
      * <p>
-     * False once the user canceled it (the subscription stays active until the end of the paid period)
-     * Based on the purchases fetched so far, so it returns false until purchases are fetched
+     * Only matches subscription products. False once the user canceled it (the subscription stays active
+     * until the end of the paid period), until purchases are fetched, or after release()
      *
      * @param productId - is the subscription product ID to check
      */
     public boolean isSubscriptionAutoRenewing(@Nullable String productId) {
+        if (isReleased || productId == null) {
+            return false;
+        }
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
-                if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
+                if (purchaseInfo.getSkuProductType() == SkuProductType.SUBSCRIPTION
+                        && purchaseInfo.getProduct().equals(productId)
+                        && purchaseInfo.isPurchased()) {
                     return purchaseInfo.isAutoRenewing();
                 }
             }
@@ -1476,11 +1582,14 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Pending purchases require completion through the Google Play Store
      * and will eventually transition to PURCHASED or canceled state
      * <p>
-     * Based on the purchases fetched so far, so it returns false until purchases are fetched
+     * Based on the purchases fetched so far, so it returns false until purchases are fetched or after release()
      *
      * @param productId - is the product ID to check
      */
     public boolean isPurchasePending(@Nullable String productId) {
+        if (isReleased || productId == null) {
+            return false;
+        }
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
                 if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPending()) {
@@ -1591,12 +1700,13 @@ public class BillingConnector implements DefaultLifecycleObserver {
     /**
      * Checks purchase state synchronously by product ID
      * <p>
-     * Answers from the last successful purchases query of the product's type (in-app products or subscriptions),
-     * so it also answers while product details are unavailable (e.g. the app started offline, or the product
-     * was deactivated in Play Console) and while the billing client reconnects
+     * Answers from purchases fetched or completed so far, so it returns YES for a completed purchase
+     * even if the initial purchases query failed, and keeps answering while product details are unavailable
+     * (e.g. the app started offline, or the product was deactivated in Play Console) or while reconnecting
      *
      * @param productId - is the product ID to check
-     * @return YES or NO once purchases of the product's type were fetched (NO also for a PENDING purchase),
+     * @return YES when the product is owned and PURCHASED,
+     * NO once purchases of the product's type were fetched, and it is not owned (or is still PENDING),
      * PURCHASED_PRODUCTS_NOT_FETCHED_YET while connected and purchases of the product's type were not fetched yet,
      * CLIENT_NOT_READY while not connected and purchases of the product's type were not fetched yet, or after release()
      */
@@ -1604,6 +1714,18 @@ public class BillingConnector implements DefaultLifecycleObserver {
     public final PurchasedResult isPurchased(@Nullable String productId) {
         if (isReleased) {
             return PurchasedResult.CLIENT_NOT_READY;
+        }
+
+        // Check completed purchases first so a purchase delivered via onPurchasesUpdated returns YES
+        // even if the initial queryPurchasesAsync failed
+        if (productId != null) {
+            synchronized (purchasedProductsSync) {
+                for (PurchaseInfo purchaseInfo : purchasedProductsList) {
+                    if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
+                        return PurchasedResult.YES;
+                    }
+                }
+            }
         }
 
         // Check the fetch state of this product's type only (unknown product IDs are treated as in-app)
@@ -1615,14 +1737,6 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return isConnected ? PurchasedResult.PURCHASED_PRODUCTS_NOT_FETCHED_YET : PurchasedResult.CLIENT_NOT_READY;
         }
 
-        // Owned purchases are known even without product details or while reconnecting
-        synchronized (purchasedProductsSync) {
-            for (PurchaseInfo purchaseInfo : purchasedProductsList) {
-                if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
-                    return PurchasedResult.YES;
-                }
-            }
-        }
         return PurchasedResult.NO;
     }
 
@@ -1630,7 +1744,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Checks purchase signature validity
      */
     private boolean isPurchaseSignatureValid(@NonNull Purchase purchase) {
-        if (base64Key == null || base64Key.trim().isEmpty()) {
+        if (isNullOrBlank(base64Key)) {
             return true;
         }
         return Security.verifyPurchase(base64Key, purchase.getOriginalJson(), purchase.getSignature(), shouldEnableLogging);
@@ -1708,7 +1822,9 @@ public class BillingConnector implements DefaultLifecycleObserver {
         isConnected = false;
 
         // Prevent memory leaks and NPEs from pending exponential backoff tasks after the lifecycle is destroyed
-        uiHandler.removeCallbacksAndMessages(null);
+        synchronized (retryConnectRunnable) {
+            uiHandler.removeCallbacksAndMessages(null);
+        }
 
         billingEventListener = null;
     }
