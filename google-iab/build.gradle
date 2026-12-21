@@ -58,7 +58,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.github.moisoni97'
                 artifactId = 'google-inapp-billing'
-                version = project.findProperty('VERSION_NAME') ?: (project.version != 'unspecified' ? project.version.toString() : '2.0.0')
+                version = project.findProperty('VERSION_NAME') ?: (project.version != 'unspecified' ? project.version.toString() : '2.0.1')
             }
         }
     }
