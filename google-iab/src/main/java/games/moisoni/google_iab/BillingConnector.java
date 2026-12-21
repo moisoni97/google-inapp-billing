@@ -45,6 +45,8 @@ import com.android.billingclient.api.QueryProductDetailsParams;
 import com.android.billingclient.api.QueryPurchasesParams;
 import com.android.billingclient.api.UnfetchedProduct;
 
+import java.io.IOException;
+import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -52,12 +54,13 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import games.moisoni.google_iab.listener.BillingEventAction;
 import games.moisoni.google_iab.type.ErrorType;
@@ -88,21 +91,25 @@ public class BillingConnector implements DefaultLifecycleObserver {
     private final AtomicLong reconnectMilliseconds = new AtomicLong(RECONNECT_TIMER_START_MILLISECONDS);
 
     private final String base64Key;
+    private final Object publicKeyLock = new Object();
+    private volatile boolean publicKeyInitialized = false;
+    private PublicKey cachedPublicKey;
 
     private final Context context;
-    private Lifecycle lifecycle;
+    private final AtomicReference<Lifecycle> lifecycleRef = new AtomicReference<>();
 
     private BillingClient billingClient;
     private volatile BillingEventListener billingEventListener;
     private volatile boolean isReleased = false;
+    private boolean callbacksCleared = false;
 
-    private List<String> consumableIds;
-    private List<String> nonConsumableIds;
-    private List<String> subscriptionIds;
+    private final Object productIdsSync = new Object();
+    private volatile List<String> consumableIds;
+    private volatile List<String> nonConsumableIds;
+    private volatile List<String> subscriptionIds;
+    private volatile Map<String, SkuProductType> productTypeById = Collections.emptyMap();
 
-    private final List<String> allProductList = new ArrayList<>();
-
-    private final List<ProductInfo> fetchedProductInfoList = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, ProductInfo> fetchedProductInfoMap = new ConcurrentHashMap<>();
     private final List<PurchaseInfo> purchasedProductsList = new ArrayList<>();
 
     private final Object purchasedProductsSync = new Object(); // Object for thread safety
@@ -127,13 +134,14 @@ public class BillingConnector implements DefaultLifecycleObserver {
     // Purchases are refreshed on every resume and a PENDING payment can take a long time to clear, so the warning is reported once
     private final Set<String> warnedPendingPurchaseTokens = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
-    private boolean shouldAutoAcknowledge = false;
-    private boolean shouldAutoConsume = false;
-    private boolean shouldEnableLogging = false;
+    private volatile boolean shouldAutoAcknowledge = false;
+    private volatile boolean shouldAutoConsume = false;
+    private volatile boolean shouldEnableLogging = false;
 
     private final AtomicBoolean isConnecting = new AtomicBoolean(false);
 
     private volatile boolean isConnected = false;
+    private volatile boolean playStoreVerified = false;
 
     // Tracked per product type so one query does not wait for (or hide the failure of) the other
     // Only set by a successful query and never reset, so later refreshes keep the last known state
@@ -172,7 +180,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
         this.init();
 
         if (lifecycle != null) {
-            this.lifecycle = lifecycle;
+            this.lifecycleRef.set(lifecycle);
             lifecycle.addObserver(this);
         }
     }
@@ -243,7 +251,11 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @NonNull
     public final BillingConnector setConsumableIds(@Nullable List<String> consumableIds) {
-        this.consumableIds = consumableIds != null ? new ArrayList<>(consumableIds) : null;
+        List<String> copy = consumableIds != null ? Collections.unmodifiableList(new ArrayList<>(consumableIds)) : null;
+        synchronized (productIdsSync) {
+            this.consumableIds = copy;
+            rebuildProductTypeIndexLocked();
+        }
         return this;
     }
 
@@ -254,7 +266,11 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @NonNull
     public final BillingConnector setNonConsumableIds(@Nullable List<String> nonConsumableIds) {
-        this.nonConsumableIds = nonConsumableIds != null ? new ArrayList<>(nonConsumableIds) : null;
+        List<String> copy = nonConsumableIds != null ? Collections.unmodifiableList(new ArrayList<>(nonConsumableIds)) : null;
+        synchronized (productIdsSync) {
+            this.nonConsumableIds = copy;
+            rebuildProductTypeIndexLocked();
+        }
         return this;
     }
 
@@ -265,8 +281,50 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @NonNull
     public final BillingConnector setSubscriptionIds(@Nullable List<String> subscriptionIds) {
-        this.subscriptionIds = subscriptionIds != null ? new ArrayList<>(subscriptionIds) : null;
+        List<String> copy = subscriptionIds != null ? Collections.unmodifiableList(new ArrayList<>(subscriptionIds)) : null;
+        synchronized (productIdsSync) {
+            this.subscriptionIds = copy;
+            rebuildProductTypeIndexLocked();
+        }
         return this;
+    }
+
+    private void rebuildProductTypeIndexLocked() {
+        List<String> consumables = consumableIds;
+        List<String> nonConsumables = nonConsumableIds;
+        List<String> subs = subscriptionIds;
+
+        int totalSize = (consumables != null ? consumables.size() : 0)
+                + (nonConsumables != null ? nonConsumables.size() : 0)
+                + (subs != null ? subs.size() : 0);
+        if (totalSize == 0) {
+            productTypeById = Collections.emptyMap();
+            return;
+        }
+
+        Map<String, SkuProductType> map = new HashMap<>(totalSize);
+        if (subs != null) {
+            for (String id : subs) {
+                if (id != null) {
+                    map.put(id, SkuProductType.SUBSCRIPTION);
+                }
+            }
+        }
+        if (nonConsumables != null) {
+            for (String id : nonConsumables) {
+                if (id != null) {
+                    map.put(id, SkuProductType.NON_CONSUMABLE);
+                }
+            }
+        }
+        if (consumables != null) {
+            for (String id : consumables) {
+                if (id != null) {
+                    map.put(id, SkuProductType.CONSUMABLE);
+                }
+            }
+        }
+        productTypeById = Collections.unmodifiableMap(map);
     }
 
     /**
@@ -311,42 +369,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * purchase() and subscribe() require it
      */
     public final boolean isReady() {
-        return isConnected && billingClient != null && billingClient.isReady() && !fetchedProductInfoList.isEmpty();
-    }
-
-    /**
-     * Returns a boolean state of the product
-     *
-     * @param productId - is the product ID that has to be checked
-     */
-    private boolean checkProductBeforeInteraction(String productId) {
-        if (!isReady()) {
-            Log("Billing client is not ready yet: not connected or product details not fetched");
-            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.CLIENT_NOT_READY,
-                    "Client is not ready yet", defaultResponseCode)));
-            return false;
-        }
-
-        if (isNullOrBlank(productId)) {
-            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
-                    "Product ID cannot be null or empty", defaultResponseCode)));
-            return false;
-        }
-
-        boolean productExists = false;
-        for (ProductInfo productInfo : fetchedProductInfoList) {
-            if (productInfo.getProduct().equals(productId)) {
-                productExists = true;
-                break;
-            }
-        }
-
-        if (!productExists) {
-            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PRODUCT_NOT_EXIST,
-                    "The product ID: " + productId + " doesn't seem to exist on Play Console", defaultResponseCode)));
-            return false;
-        }
-        return true;
+        return isConnected && billingClient != null && billingClient.isReady() && !fetchedProductInfoMap.isEmpty();
     }
 
     /**
@@ -358,6 +381,10 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @param purchaseInfo - is the purchase that has to be checked
      */
     private boolean checkPurchaseBeforeInteraction(@NonNull PurchaseInfo purchaseInfo) {
+        if (isReleased) {
+            return false;
+        }
+
         if (billingClient == null || !billingClient.isReady()) {
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.CLIENT_NOT_READY,
                     "Client is not ready yet", defaultResponseCode)));
@@ -440,19 +467,20 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return this;
         }
 
-        if (!isPlayStoreInstalled(context)) {
-            isConnecting.set(false);
-            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PLAY_STORE_NOT_INSTALLED,
-                    "Google Play Store is not installed", BILLING_UNAVAILABLE)));
-            return this;
+        if (!playStoreVerified) {
+            if (!isPlayStoreInstalled(context)) {
+                isConnecting.set(false);
+                postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PLAY_STORE_NOT_INSTALLED,
+                        "Google Play Store is not installed", BILLING_UNAVAILABLE)));
+                return this;
+            }
+            playStoreVerified = true;
         }
 
         List<String> productInAppList = getInAppProductIds();
         List<String> productSubsList = getSubsProductIds();
 
-        // Clear the list to prevent duplicates during a reconnection attempt
-        allProductList.clear();
-
+        List<String> allProductList = new ArrayList<>(productInAppList.size() + productSubsList.size());
         allProductList.addAll(productInAppList);
         allProductList.addAll(productSubsList);
 
@@ -509,8 +537,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
                             // Start a new generation so late responses from a previous connection are ignored
                             int generation = connectionGeneration.incrementAndGet();
 
-                            // Clear previously fetched products and query states once so new queries accumulate cleanly for this connection
-                            fetchedProductInfoList.clear();
+                            // Keep existing fetchedProductInfoMap entries until new queries succeed so isReady() stays true across reconnects
                             queriedInAppDetails = false;
                             queriedSubsDetails = false;
 
@@ -574,15 +601,18 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Returns whether any in-app (consumable or non-consumable) product IDs are configured
      */
     private boolean hasInAppProducts() {
-        return (consumableIds != null && !consumableIds.isEmpty())
-                || (nonConsumableIds != null && !nonConsumableIds.isEmpty());
+        List<String> consumables = consumableIds;
+        List<String> nonConsumables = nonConsumableIds;
+        return (consumables != null && !consumables.isEmpty())
+                || (nonConsumables != null && !nonConsumables.isEmpty());
     }
 
     /**
      * Returns whether any subscription product IDs are configured
      */
     private boolean hasSubsProducts() {
-        return subscriptionIds != null && !subscriptionIds.isEmpty();
+        List<String> subs = subscriptionIds;
+        return subs != null && !subs.isEmpty();
     }
 
     /**
@@ -590,14 +620,18 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @NonNull
     private List<String> getInAppProductIds() {
-        List<String> productInAppList = new ArrayList<>();
+        List<String> consumables = consumableIds;
+        List<String> nonConsumables = nonConsumableIds;
+        List<String> productInAppList = new ArrayList<>(
+                (consumables != null ? consumables.size() : 0)
+                        + (nonConsumables != null ? nonConsumables.size() : 0));
 
-        if (consumableIds != null) {
-            productInAppList.addAll(consumableIds);
+        if (consumables != null) {
+            productInAppList.addAll(consumables);
         }
 
-        if (nonConsumableIds != null) {
-            productInAppList.addAll(nonConsumableIds);
+        if (nonConsumables != null) {
+            productInAppList.addAll(nonConsumables);
         }
         return productInAppList;
     }
@@ -607,12 +641,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
      */
     @NonNull
     private List<String> getSubsProductIds() {
-        List<String> productSubsList = new ArrayList<>();
-
-        if (subscriptionIds != null) {
-            productSubsList.addAll(subscriptionIds);
-        }
-        return productSubsList;
+        List<String> subs = subscriptionIds;
+        return subs != null ? new ArrayList<>(subs) : new ArrayList<>();
     }
 
     /**
@@ -746,25 +776,34 @@ public class BillingConnector implements DefaultLifecycleObserver {
                     }
                 }
 
-                if (productDetailsList.isEmpty()) {
+                List<ProductInfo> fetchedProductInfo = new ArrayList<>(productDetailsList.size());
+                for (ProductDetails productDetails : productDetailsList) {
+                    ProductInfo productInfo = generateProductInfo(productDetails);
+                    fetchedProductInfo.add(productInfo);
+                    fetchedProductInfoMap.put(productInfo.getProduct(), productInfo);
+                }
+
+                // Remove stale entries of this product type that were not returned in the latest OK response
+                Iterator<Map.Entry<String, ProductInfo>> staleIterator = fetchedProductInfoMap.entrySet().iterator();
+                while (staleIterator.hasNext()) {
+                    Map.Entry<String, ProductInfo> entry = staleIterator.next();
+                    if (Objects.equals(productType, entry.getValue().getType()) && !foundProductIds.contains(entry.getKey())) {
+                        staleIterator.remove();
+                    }
+                }
+
+                if (fetchedProductInfo.isEmpty()) {
                     Log("Query Product Details: No valid products found. Make sure product IDs are configured on Play Console");
                     postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.BILLING_ERROR,
                             "No products found", defaultResponseCode)));
                 } else {
-                    Log("Query Product Details: data found for " + productDetailsList.size() + " products");
+                    Log("Query Product Details: data found for " + fetchedProductInfo.size() + " products");
 
-                    List<ProductInfo> fetchedProductInfo = new ArrayList<>();
-                    for (ProductDetails productDetails : productDetailsList) {
-                        fetchedProductInfo.add(generateProductInfo(productDetails));
-                    }
-
-                    // Append newly fetched products
-                    fetchedProductInfoList.addAll(fetchedProductInfo);
-
+                    List<ProductInfo> immutableFetchedProducts = Collections.unmodifiableList(fetchedProductInfo);
                     switch (productType) {
                         case INAPP:
                         case SUBS:
-                            postBillingEvent(listener -> listener.onProductsFetched(fetchedProductInfo));
+                            postBillingEvent(listener -> listener.onProductsFetched(immutableFetchedProducts));
                             break;
                         default:
                             throw new IllegalStateException("Product type is not implemented");
@@ -846,24 +885,11 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @return the product type, or null if the product ID is not in any list
      */
     @Nullable
-    private SkuProductType findSkuProductType(String productId) {
+    private SkuProductType findSkuProductType(@Nullable String productId) {
         if (productId == null) {
             return null;
         }
-
-        if (consumableIds != null && consumableIds.contains(productId)) {
-            return SkuProductType.CONSUMABLE;
-        }
-
-        if (nonConsumableIds != null && nonConsumableIds.contains(productId)) {
-            return SkuProductType.NON_CONSUMABLE;
-        }
-
-        if (subscriptionIds != null && subscriptionIds.contains(productId)) {
-            return SkuProductType.SUBSCRIPTION;
-        }
-
-        return null;
+        return productTypeById.get(productId);
     }
 
     /**
@@ -1012,15 +1038,10 @@ public class BillingConnector implements DefaultLifecycleObserver {
             }
         }
 
-        Map<String, ProductInfo> productInfoMap = new HashMap<>();
-        for (ProductInfo productInfo : fetchedProductInfoList) {
-            productInfoMap.put(productInfo.getProduct(), productInfo);
-        }
-
         for (Purchase purchase : validPurchases) {
             for (Purchase.Product purchaseProduct : purchase.getProductsList()) {
                 String productId = purchaseProduct.getProductId();
-                ProductInfo foundProductInfo = productInfoMap.get(productId);
+                ProductInfo foundProductInfo = fetchedProductInfoMap.get(productId);
                 if (foundProductInfo != null) {
                     PurchaseInfo purchaseInfo = new PurchaseInfo(foundProductInfo, purchase);
                     signatureValidPurchases.add(purchaseInfo);
@@ -1066,15 +1087,16 @@ public class BillingConnector implements DefaultLifecycleObserver {
                         iterator.remove();
                     }
                 }
-            } else {
+            } else if (!signatureValidPurchases.isEmpty()) {
                 // Remove any existing entries with matching tokens to prevent duplicates (when updating from onPurchasesUpdated)
+                Set<String> incomingTokens = new HashSet<>(signatureValidPurchases.size());
                 for (PurchaseInfo newPurchase : signatureValidPurchases) {
-                    Iterator<PurchaseInfo> iterator = purchasedProductsList.iterator();
-                    while (iterator.hasNext()) {
-                        PurchaseInfo existingPurchase = iterator.next();
-                        if (existingPurchase.getPurchaseToken().equals(newPurchase.getPurchaseToken())) {
-                            iterator.remove();
-                        }
+                    incomingTokens.add(newPurchase.getPurchaseToken());
+                }
+                Iterator<PurchaseInfo> iterator = purchasedProductsList.iterator();
+                while (iterator.hasNext()) {
+                    if (incomingTokens.contains(iterator.next().getPurchaseToken())) {
+                        iterator.remove();
                     }
                 }
             }
@@ -1082,6 +1104,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
             // Add new purchases
             purchasedProductsList.addAll(signatureValidPurchases);
         }
+
+        List<PurchaseInfo> immutablePurchases = Collections.unmodifiableList(signatureValidPurchases);
 
         if (purchasedProductsFetched) {
             // Mark as fetched before posting, so isPurchased() is accurate inside onPurchasedProductsFetched
@@ -1091,39 +1115,57 @@ public class BillingConnector implements DefaultLifecycleObserver {
                 fetchedSubsPurchases = true;
             }
 
-            postBillingEvent(listener -> listener.onPurchasedProductsFetched(productType, signatureValidPurchases));
-        } else if (!signatureValidPurchases.isEmpty()) {
+            postBillingEvent(listener -> listener.onPurchasedProductsFetched(productType, immutablePurchases));
+        } else if (!immutablePurchases.isEmpty()) {
             // Skip the callback when every purchase was rejected, the errors were already reported
-            postBillingEvent(listener -> listener.onProductsPurchased(signatureValidPurchases));
+            postBillingEvent(listener -> listener.onProductsPurchased(immutablePurchases));
         }
 
         // Track processed tokens to prevent duplicate consume/acknowledge on multi-product purchases
         Set<String> processedConsumeTokens = new HashSet<>();
         Set<String> processedAcknowledgeTokens = new HashSet<>();
+        boolean autoConsume = shouldAutoConsume;
+        boolean autoAcknowledge = shouldAutoAcknowledge;
 
-        for (PurchaseInfo purchaseInfo : signatureValidPurchases) {
+        for (PurchaseInfo purchaseInfo : immutablePurchases) {
             String token = purchaseInfo.getPurchaseToken();
+            boolean isPending = purchaseInfo.isPending();
 
-            // A PENDING purchase can't be consumed/acknowledged yet, its CONSUME_WARNING / ACKNOWLEDGE_WARNING is reported only once
-            // It is processed again by a later refresh once its state becomes PURCHASED
-            if (purchaseInfo.isPending() && !warnedPendingPurchaseTokens.add(token)) {
-                Log("Handling purchases: purchase is still PENDING: " + purchaseInfo.getProduct());
+            if (!isPending) {
+                warnedPendingPurchaseTokens.remove(token);
+            }
+
+            boolean isConsumable = purchaseInfo.getSkuProductType() == SkuProductType.CONSUMABLE;
+            boolean willAutoConsume = autoConsume && isConsumable;
+            boolean willAutoAcknowledge = autoAcknowledge && !isConsumable;
+
+            if (!willAutoConsume && !willAutoAcknowledge) {
                 continue;
             }
 
-            if (shouldAutoConsume && purchaseInfo.getSkuProductType() == SkuProductType.CONSUMABLE) {
-                if (processedConsumeTokens.add(token)) {
-                    consumePurchase(purchaseInfo);
+            if (isPending) {
+                // Only record once the client can actually emit the pending warning for this token
+                if (isReleased || billingClient == null || !billingClient.isReady() || isNullOrBlank(token)) {
+                    if (willAutoConsume && processedConsumeTokens.add(token)) {
+                        consumePurchase(purchaseInfo);
+                    }
+                    if (willAutoAcknowledge && processedAcknowledgeTokens.add(token)) {
+                        acknowledgePurchase(purchaseInfo);
+                    }
+                    continue;
+                }
+                if (!warnedPendingPurchaseTokens.add(token)) {
+                    Log("Handling purchases: purchase is still PENDING: " + purchaseInfo.getProduct());
+                    continue;
                 }
             }
 
-            if (shouldAutoAcknowledge) {
-                boolean isProductConsumable = purchaseInfo.getSkuProductType() == SkuProductType.CONSUMABLE;
-                if (!isProductConsumable) {
-                    if (processedAcknowledgeTokens.add(token)) {
-                        acknowledgePurchase(purchaseInfo);
-                    }
-                }
+            if (willAutoConsume && processedConsumeTokens.add(token)) {
+                consumePurchase(purchaseInfo);
+            }
+
+            if (willAutoAcknowledge && processedAcknowledgeTokens.add(token)) {
+                acknowledgePurchase(purchaseInfo);
             }
         }
     }
@@ -1317,7 +1359,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @return the product details, or null if the billing flow can not be launched (the error is already reported)
      */
     @Nullable
-    private ProductDetails findProductDetailsBeforePurchase(Activity activity, String productId) {
+    private ProductDetails findProductDetailsBeforePurchase(@Nullable Activity activity, @Nullable String productId) {
         if (isInvalidActivity(activity)) {
             Log("Billing client can not launch billing flow because activity is invalid");
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
@@ -1325,20 +1367,27 @@ public class BillingConnector implements DefaultLifecycleObserver {
             return null;
         }
 
-        if (!checkProductBeforeInteraction(productId)) {
+        if (!isReady()) {
+            Log("Billing client is not ready yet: not connected or product details not fetched");
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.CLIENT_NOT_READY,
+                    "Client is not ready yet", defaultResponseCode)));
             return null;
         }
 
-        for (ProductInfo productInfo : fetchedProductInfoList) {
-            if (productInfo.getProduct().equals(productId)) {
-                return productInfo.getProductDetails();
-            }
+        if (isNullOrBlank(productId)) {
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
+                    "Product ID cannot be null or empty", defaultResponseCode)));
+            return null;
         }
 
-        Log("Billing client can not launch billing flow because product details are missing for product: " + productId);
-        postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PRODUCT_NOT_EXIST,
-                "Product details not found for " + productId, defaultResponseCode)));
-        return null;
+        ProductInfo productInfo = fetchedProductInfoMap.get(productId);
+        if (productInfo == null) {
+            postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.PRODUCT_NOT_EXIST,
+                    "The product ID: " + productId + " doesn't seem to exist on Play Console", defaultResponseCode)));
+            return null;
+        }
+
+        return productInfo.getProductDetails();
     }
 
     /**
@@ -1747,7 +1796,30 @@ public class BillingConnector implements DefaultLifecycleObserver {
         if (isNullOrBlank(base64Key)) {
             return true;
         }
-        return Security.verifyPurchase(base64Key, purchase.getOriginalJson(), purchase.getSignature(), shouldEnableLogging);
+        PublicKey publicKey = getOrDecodePublicKey();
+        if (publicKey == null) {
+            return false;
+        }
+        return Security.verifyPurchase(publicKey, purchase.getOriginalJson(), purchase.getSignature(), shouldEnableLogging);
+    }
+
+    @Nullable
+    private PublicKey getOrDecodePublicKey() {
+        if (!publicKeyInitialized) {
+            synchronized (publicKeyLock) {
+                if (!publicKeyInitialized) {
+                    try {
+                        cachedPublicKey = Security.generatePublicKey(base64Key);
+                    } catch (IOException e) {
+                        Log("Error generating PublicKey from encoded key: " + e.getMessage());
+                        cachedPublicKey = null;
+                    }
+                    // Volatile write publishes cachedPublicKey (or null on failure) before setting the flag
+                    publicKeyInitialized = true;
+                }
+            }
+        }
+        return cachedPublicKey;
     }
 
     /**
@@ -1800,18 +1872,13 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Ends the connection and stops all callbacks. The instance can't be connected again, create a new one instead
      * <p>
-     * When a lifecycle was provided, call it on the main thread (the lifecycle only allows removing its observers there)
+     * Safe to call from any thread and safe to call more than once
      */
     public void release() {
         // Mark as released first so concurrent BillingClient callbacks cannot enqueue listener work
         isReleased = true;
 
         isConnecting.set(false);
-
-        if (lifecycle != null) {
-            lifecycle.removeObserver(this);
-            lifecycle = null;
-        }
 
         // End the connection in any state (not only when ready) so a connection still being established is not leaked
         if (billingClient != null) {
@@ -1821,12 +1888,25 @@ public class BillingConnector implements DefaultLifecycleObserver {
 
         isConnected = false;
 
-        // Prevent memory leaks and NPEs from pending exponential backoff tasks after the lifecycle is destroyed
+        // Clear pending callbacks once so a second concurrent release() cannot cancel a posted observer removal
         synchronized (retryConnectRunnable) {
-            uiHandler.removeCallbacksAndMessages(null);
+            if (!callbacksCleared) {
+                callbacksCleared = true;
+                uiHandler.removeCallbacksAndMessages(null);
+            }
         }
 
         billingEventListener = null;
+
+        Lifecycle observedLifecycle = lifecycleRef.getAndSet(null);
+        if (observedLifecycle != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                observedLifecycle.removeObserver(this);
+            } else {
+                // Post after removeCallbacksAndMessages(null) so the observer removal is not canceled
+                uiHandler.post(() -> observedLifecycle.removeObserver(this));
+            }
+        }
     }
 
     /**

@@ -4,8 +4,6 @@ import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
 
-import androidx.annotation.NonNull;
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
@@ -27,27 +25,19 @@ class Security {
     static final private String SIGNATURE_ALGORITHM = "SHA1withRSA";
 
     /**
-     * Verifies that the data was signed with the given signature.
+     * Verifies that the data was signed with the given signature using a pre-decoded public key.
      *
-     * @param base64PublicKey the base64-encoded public key to use for verifying
-     * @param signedData      the signed JSON string (signed, not encrypted)
-     * @param signature       the signature for the data, signed with the private key
-     * @param shouldLog       whether verification failures should be printed to logcat
+     * @param publicKey  the decoded RSA public key to use for verifying
+     * @param signedData the signed JSON string (signed, not encrypted)
+     * @param signature  the signature for the data, signed with the private key
+     * @param shouldLog  whether verification failures should be printed to logcat
      */
-    static public boolean verifyPurchase(String base64PublicKey, String signedData, String signature, boolean shouldLog) {
-        if ((TextUtils.isEmpty(signedData) || TextUtils.isEmpty(base64PublicKey)
-                || TextUtils.isEmpty(signature))
-        ) {
+    static boolean verifyPurchase(PublicKey publicKey, String signedData, String signature, boolean shouldLog) {
+        if (publicKey == null || TextUtils.isEmpty(signedData) || TextUtils.isEmpty(signature)) {
             if (shouldLog) Log.w(TAG, "Purchase verification failed: missing data.");
             return false;
         }
-        try {
-            PublicKey key = generatePublicKey(base64PublicKey);
-            return verify(key, signedData, signature, shouldLog);
-        } catch (IOException e) {
-            if (shouldLog) Log.e(TAG, "Error generating PublicKey from encoded key: " + e.getMessage());
-            return false;
-        }
+        return verify(publicKey, signedData, signature, shouldLog);
     }
 
     /**
@@ -57,7 +47,7 @@ class Security {
      * @throws IOException if encoding algorithm is not supported or key specification
      *                     is invalid
      */
-    static private PublicKey generatePublicKey(String encodedPublicKey) throws IOException {
+    static PublicKey generatePublicKey(String encodedPublicKey) throws IOException {
         try {
             byte[] decodedKey = Base64.decode(encodedPublicKey, Base64.DEFAULT);
             KeyFactory keyFactory = KeyFactory.getInstance(KEY_FACTORY_ALGORITHM);
@@ -83,8 +73,7 @@ class Security {
      * @param shouldLog  whether verification failures should be printed to logcat
      * @return true if the data and signature match
      */
-    @NonNull
-    static private Boolean verify(PublicKey publicKey, String signedData, String signature, boolean shouldLog) {
+    static private boolean verify(PublicKey publicKey, String signedData, String signature, boolean shouldLog) {
         byte[] signatureBytes;
         try {
             signatureBytes = Base64.decode(signature, Base64.DEFAULT);
