@@ -15,8 +15,13 @@ android {
         consumerProguardFiles "consumer-rules.pro"
 
         aarMetadata {
-            minCompileSdk = 23
+            minCompileSdk = 35
         }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
 
     buildTypes {
@@ -30,12 +35,6 @@ android {
         singleVariant("release") {
             withSourcesJar()
             withJavadocJar()
-        }
-
-        multipleVariants {
-            withSourcesJar()
-            withJavadocJar()
-            allVariants()
         }
     }
 
@@ -51,12 +50,13 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.github.moisoni97'
                 artifactId = 'google-inapp-billing'
-                version = '2.0.0'
+                version = project.findProperty('VERSION_NAME') ?: (project.version != 'unspecified' ? project.version.toString() : '2.0.0')
             }
         }
     }
 }
 
+// AGP 9 built-in Kotlin adds kotlin-stdlib even to pure Java library modules
 configurations.configureEach {
     withDependencies { dependencies ->
         dependencies.removeIf { it.group == 'org.jetbrains.kotlin' && it.name == 'kotlin-stdlib' }

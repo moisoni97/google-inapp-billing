@@ -66,7 +66,7 @@ public class PurchaseInfo {
         this.product = product;
         this.skuProductType = skuProductType;
         this.accountIdentifiers = purchase.getAccountIdentifiers();
-        this.products = purchase.getProducts();
+        this.products = Collections.unmodifiableList(purchase.getProducts());
         this.orderId = purchase.getOrderId();
         this.purchaseToken = purchase.getPurchaseToken();
         this.originalJson = purchase.getOriginalJson();
@@ -83,6 +83,7 @@ public class PurchaseInfo {
     /**
      * Returns CONSUMABLE, NON_CONSUMABLE or SUBSCRIPTION, based on the product ID list the product was added to
      */
+    @NonNull
     public SkuProductType getSkuProductType() {
         return skuProductType;
     }
@@ -101,6 +102,7 @@ public class PurchaseInfo {
     /**
      * Returns the original Play Billing Purchase
      */
+    @NonNull
     public Purchase getPurchase() {
         return purchase;
     }
@@ -108,6 +110,7 @@ public class PurchaseInfo {
     /**
      * Returns the product ID of this entry (one of getProducts())
      */
+    @NonNull
     public String getProduct() {
         return product;
     }
@@ -123,8 +126,9 @@ public class PurchaseInfo {
     /**
      * Returns all product IDs of the purchase (read-only), usually a single one
      */
+    @NonNull
     public List<String> getProducts() {
-        return Collections.unmodifiableList(products);
+        return products;
     }
 
     /**
@@ -140,6 +144,7 @@ public class PurchaseInfo {
      * <p>
      * Used to consume or acknowledge the purchase, and to verify it on a server
      */
+    @NonNull
     public String getPurchaseToken() {
         return purchaseToken;
     }
@@ -149,6 +154,7 @@ public class PurchaseInfo {
      * <p>
      * Send it with getSignature() to a server to verify the purchase there
      */
+    @NonNull
     public String getOriginalJson() {
         return originalJson;
     }
@@ -158,6 +164,7 @@ public class PurchaseInfo {
      * <p>
      * Play Billing no longer supports setting one, so it is empty for new purchases
      */
+    @NonNull
     public String getDeveloperPayload() {
         return developerPayload;
     }
@@ -165,6 +172,7 @@ public class PurchaseInfo {
     /**
      * Returns the package name of the app the purchase belongs to
      */
+    @NonNull
     public String getPackageName() {
         return packageName;
     }
@@ -175,6 +183,7 @@ public class PurchaseInfo {
      * It can be verified with the license key (public key) from Play Console. BillingConnector verifies it
      * when a license key is passed to its constructor
      */
+    @NonNull
     public String getSignature() {
         return signature;
     }
@@ -243,7 +252,7 @@ public class PurchaseInfo {
      * Two PurchaseInfo are equal when they have the same purchase token and product ID
      */
     @Override
-    public boolean equals(Object obj) {
+    public boolean equals(@Nullable Object obj) {
         if (this == obj) return true;
         if (obj == null || getClass() != obj.getClass()) return false;
         PurchaseInfo that = (PurchaseInfo) obj;

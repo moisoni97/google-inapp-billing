@@ -1,6 +1,7 @@
 package games.moisoni.google_iab.model;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.android.billingclient.api.BillingResult;
 
@@ -21,7 +22,7 @@ public class BillingResponse {
      * @param debugMessage - is a message describing the error
      * @param responseCode - is the Play Billing response code, or 99 for errors detected by the library
      */
-    public BillingResponse(ErrorType errorType, String debugMessage, int responseCode) {
+    public BillingResponse(@NonNull ErrorType errorType, @Nullable String debugMessage, int responseCode) {
         this.errorType = errorType;
         this.debugMessage = debugMessage;
         this.responseCode = responseCode;
@@ -30,13 +31,14 @@ public class BillingResponse {
     /**
      * Uses the debug message and response code of a Play Billing result
      */
-    public BillingResponse(ErrorType errorType, @NonNull BillingResult billingResult) {
+    public BillingResponse(@NonNull ErrorType errorType, @NonNull BillingResult billingResult) {
         this(errorType, billingResult.getDebugMessage(), billingResult.getResponseCode());
     }
 
     /**
      * Returns the type of the error
      */
+    @NonNull
     public ErrorType getErrorType() {
         return errorType;
     }
@@ -46,6 +48,7 @@ public class BillingResponse {
      * <p>
      * Meant for logging and debugging, not for display to users
      */
+    @Nullable
     public String getDebugMessage() {
         return debugMessage;
     }

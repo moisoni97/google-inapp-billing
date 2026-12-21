@@ -33,7 +33,7 @@ public class ProductInfo {
     /**
      * Creates a ProductInfo from the product details returned by Play Billing
      */
-    public ProductInfo(SkuProductType skuProductType, @NonNull ProductDetails productDetails) {
+    public ProductInfo(@NonNull SkuProductType skuProductType, @NonNull ProductDetails productDetails) {
         this.skuProductType = skuProductType;
         this.productDetails = productDetails;
         this.product = productDetails.getProductId();
@@ -54,19 +54,21 @@ public class ProductInfo {
         }
 
         List<ProductDetails.SubscriptionOfferDetails> offerDetailsList = productDetails.getSubscriptionOfferDetails();
-        this.subscriptionOfferDetails = new ArrayList<>();
-
-        if (offerDetailsList != null) {
+        if (offerDetailsList != null && !offerDetailsList.isEmpty()) {
+            List<SubscriptionOfferDetails> offers = new ArrayList<>(offerDetailsList.size());
             for (ProductDetails.SubscriptionOfferDetails details : offerDetailsList) {
-                SubscriptionOfferDetails newOfferDetails = createSubscriptionOfferDetails(details);
-                this.subscriptionOfferDetails.add(newOfferDetails);
+                offers.add(createSubscriptionOfferDetails(details));
             }
+            this.subscriptionOfferDetails = Collections.unmodifiableList(offers);
+        } else {
+            this.subscriptionOfferDetails = Collections.emptyList();
         }
     }
 
     /**
      * Returns CONSUMABLE, NON_CONSUMABLE or SUBSCRIPTION, based on the product ID list the product was added to
      */
+    @NonNull
     public SkuProductType getSkuProductType() {
         return skuProductType;
     }
@@ -74,6 +76,7 @@ public class ProductInfo {
     /**
      * Returns the original Play Billing ProductDetails
      */
+    @NonNull
     public ProductDetails getProductDetails() {
         return productDetails;
     }
@@ -81,6 +84,7 @@ public class ProductInfo {
     /**
      * Returns the product ID
      */
+    @NonNull
     public String getProduct() {
         return product;
     }
@@ -88,6 +92,7 @@ public class ProductInfo {
     /**
      * Returns the description set in Play Console
      */
+    @NonNull
     public String getDescription() {
         return description;
     }
@@ -97,6 +102,7 @@ public class ProductInfo {
      * <p>
      * Use getName() for the product name only
      */
+    @NonNull
     public String getTitle() {
         return title;
     }
@@ -104,6 +110,7 @@ public class ProductInfo {
     /**
      * Returns the Play Billing product type: "inapp" (BillingClient.ProductType.INAPP) or "subs" (BillingClient.ProductType.SUBS)
      */
+    @NonNull
     public String getType() {
         return type;
     }
@@ -111,6 +118,7 @@ public class ProductInfo {
     /**
      * Returns the product name set in Play Console, without the app name (e.g. "100 Coins")
      */
+    @NonNull
     public String getName() {
         return name;
     }
@@ -147,8 +155,9 @@ public class ProductInfo {
      * <p>
      * Google Play does not guarantee their order, use getBasePlanId() / getOfferId() to find a specific one
      */
+    @NonNull
     public List<SubscriptionOfferDetails> getSubscriptionOfferDetails() {
-        return Collections.unmodifiableList(subscriptionOfferDetails);
+        return subscriptionOfferDetails;
     }
 
     @NonNull

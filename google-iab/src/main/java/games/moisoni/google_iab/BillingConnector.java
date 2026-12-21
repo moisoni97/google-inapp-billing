@@ -219,7 +219,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * so setting it before or right after connect() (on the main thread) misses no event
      * Events delivered while no listener is set are dropped
      */
-    public final void setBillingEventListener(BillingEventListener billingEventListener) {
+    public final void setBillingEventListener(@Nullable BillingEventListener billingEventListener) {
         this.billingEventListener = billingEventListener;
     }
 
@@ -228,7 +228,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Consumables can be purchased again once consumed. Must be called before connect()
      */
-    public final BillingConnector setConsumableIds(List<String> consumableIds) {
+    @NonNull
+    public final BillingConnector setConsumableIds(@Nullable List<String> consumableIds) {
         this.consumableIds = consumableIds != null ? new ArrayList<>(consumableIds) : null;
         return this;
     }
@@ -238,7 +239,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Non-consumables are purchased once and acknowledged. Must be called before connect()
      */
-    public final BillingConnector setNonConsumableIds(List<String> nonConsumableIds) {
+    @NonNull
+    public final BillingConnector setNonConsumableIds(@Nullable List<String> nonConsumableIds) {
         this.nonConsumableIds = nonConsumableIds != null ? new ArrayList<>(nonConsumableIds) : null;
         return this;
     }
@@ -248,7 +250,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Subscriptions are acknowledged. Must be called before connect()
      */
-    public final BillingConnector setSubscriptionIds(List<String> subscriptionIds) {
+    @NonNull
+    public final BillingConnector setSubscriptionIds(@Nullable List<String> subscriptionIds) {
         this.subscriptionIds = subscriptionIds != null ? new ArrayList<>(subscriptionIds) : null;
         return this;
     }
@@ -259,6 +262,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Non-consumable and subscription purchases are acknowledged as soon as they are PURCHASED
      * Without it, call acknowledgePurchase() within 3 days, otherwise Google refunds the purchase
      */
+    @NonNull
     public final BillingConnector autoAcknowledge() {
         shouldAutoAcknowledge = true;
         return this;
@@ -270,6 +274,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Consumable purchases are consumed as soon as they are PURCHASED
      * Without it, call consumePurchase() within 3 days, otherwise Google refunds the purchase
      */
+    @NonNull
     public final BillingConnector autoConsume() {
         shouldAutoConsume = true;
         return this;
@@ -280,6 +285,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Logs to Logcat with the tag "BillingConnector". Don't enable it in release builds
      */
+    @NonNull
     public final BillingConnector enableLogging() {
         shouldEnableLogging = true;
         return this;
@@ -396,6 +402,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @throws IllegalArgumentException if no product IDs were set, a product ID is null,
      *                                  or a product ID appears more than once across the lists
      */
+    @NonNull
     public final BillingConnector connect() {
         if (isReleased) {
             Log("Cannot connect: BillingConnector has already been released");
@@ -888,6 +895,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Returns DISCONNECTED while the billing client is not connected
      */
+    @NonNull
     public SupportState isSubscriptionSupported() {
         if (billingClient == null || !billingClient.isReady()) {
             Log("Subscriptions support check: client is not ready");
@@ -1184,7 +1192,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * For subscriptions, use subscribe()
      */
-    public final void purchase(Activity activity, String productId) {
+    public final void purchase(@NonNull Activity activity, @NonNull String productId) {
         purchase(activity, productId, notAnOffer);
     }
 
@@ -1297,7 +1305,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Requires isReady() and must be called on the main thread. The result is reported through onProductsPurchased()
      * or onBillingError() (e.g. USER_CANCELED)
      */
-    public final void subscribe(Activity activity, String productId, int selectedOfferIndex) {
+    public final void subscribe(@NonNull Activity activity, @NonNull String productId, int selectedOfferIndex) {
         purchase(activity, productId, selectedOfferIndex);
     }
 
@@ -1310,7 +1318,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Requires isReady() and must be called on the main thread. The result is reported through onProductsPurchased()
      * or onBillingError() (e.g. USER_CANCELED)
      */
-    public final void subscribe(Activity activity, String productId) {
+    public final void subscribe(@NonNull Activity activity, @NonNull String productId) {
         purchase(activity, productId, 0);
     }
 
@@ -1328,7 +1336,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * @param basePlanId - is the base plan ID from Play Console
      * @param offerId    - is the offer ID from Play Console, or null to purchase the base plan without an offer
      */
-    public final void subscribe(Activity activity, String productId, String basePlanId, @Nullable String offerId) {
+    public final void subscribe(@NonNull Activity activity, @NonNull String productId, @NonNull String basePlanId, @Nullable String offerId) {
         ProductDetails productDetails = findProductDetailsBeforePurchase(activity, productId);
         if (productDetails == null) {
             return;
@@ -1392,7 +1400,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * Opens the Google Play subscriptions page, where the user can cancel it (a subscription can't be canceled from the app)
      * Opens the page of the given subscription, or the general subscriptions page when productId is null or empty
      */
-    public final void unsubscribe(Activity activity, String productId) {
+    public final void unsubscribe(@NonNull Activity activity, @Nullable String productId) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             Log("Handling subscription cancellation: invalid activity");
             postBillingEvent(listener -> listener.onBillingError(BillingConnector.this, new BillingResponse(ErrorType.DEVELOPER_ERROR,
@@ -1432,7 +1440,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      *
      * @param productId - is the subscription product ID to check
      */
-    public boolean isSubscriptionActive(String productId) {
+    public boolean isSubscriptionActive(@Nullable String productId) {
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
                 if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
@@ -1451,7 +1459,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      *
      * @param productId - is the subscription product ID to check
      */
-    public boolean isSubscriptionAutoRenewing(String productId) {
+    public boolean isSubscriptionAutoRenewing(@Nullable String productId) {
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
                 if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPurchased()) {
@@ -1472,7 +1480,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      *
      * @param productId - is the product ID to check
      */
-    public boolean isPurchasePending(String productId) {
+    public boolean isPurchasePending(@Nullable String productId) {
         synchronized (purchasedProductsSync) {
             for (PurchaseInfo purchaseInfo : purchasedProductsList) {
                 if (purchaseInfo.getProduct().equals(productId) && purchaseInfo.isPending()) {
@@ -1563,9 +1571,10 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * A read-only snapshot of the purchases fetched so far (all product types), empty until purchases are fetched
      * Also contains PENDING purchases, check PurchaseInfo.isPurchased()
      */
+    @NonNull
     public List<PurchaseInfo> getPurchasedProductsList() {
         synchronized (purchasedProductsSync) {
-            return List.copyOf(purchasedProductsList);
+            return Collections.unmodifiableList(new ArrayList<>(purchasedProductsList));
         }
     }
 
@@ -1574,6 +1583,7 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * <p>
      * Same as isPurchased(productInfo.getProduct())
      */
+    @NonNull
     public final PurchasedResult isPurchased(@NonNull ProductInfo productInfo) {
         return isPurchased(productInfo.getProduct());
     }
@@ -1590,7 +1600,8 @@ public class BillingConnector implements DefaultLifecycleObserver {
      * PURCHASED_PRODUCTS_NOT_FETCHED_YET while connected and purchases of the product's type were not fetched yet,
      * CLIENT_NOT_READY while not connected and purchases of the product's type were not fetched yet, or after release()
      */
-    public final PurchasedResult isPurchased(String productId) {
+    @NonNull
+    public final PurchasedResult isPurchased(@Nullable String productId) {
         if (isReleased) {
             return PurchasedResult.CLIENT_NOT_READY;
         }
